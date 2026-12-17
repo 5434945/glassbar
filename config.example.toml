@@ -1,0 +1,41 @@
+# GlassBar 配置文件示例 (Windows 11 原生 Rust 任务栏透明工具)
+# 将此文件复制到 glassbar.exe 同目录下并重命名为 config.toml 即可生效（程序支持热重载）
+#
+# mode 可选:
+#   "clear"   - 全透明
+#   "blur"    - 毛玻璃模糊（配合 blur_strength 0..100 调节雾度）
+#   "acrylic" - 亚克力磨砂（配合 blur_strength 0..100 调节雾度）
+#   "opaque"  - 纯色不透明
+#   "normal"  - 系统默认样式
+#
+# color 格式: "#AARRGGBB"（例如 "#00000000" 表示使用主题自适应默认色，"#40202024" 自定义深灰半透）
+
+# 毛玻璃 / 亚克力模糊强度 (0..=100, 默认 40)
+#   0..=20  轻盈通透 (DWM BlurBehind，保留鲜艳壁纸色彩)
+#  21..=100 深度毛玻璃 / 磨砂 (DWM Acrylic，随数值平滑增强雾度)
+blur_strength = 40
+
+# 守护系统透明开关 (EnableTransparency = 1)，防止远程桌面软件关闭系统透明效果
+guard_transparency = true
+
+# 常规桌面状态
+[desktop]
+mode = "clear"
+color = "#00000000"
+hide_line = true
+
+# 任意窗口最大化时
+[maximized]
+enabled = true
+mode = "normal"
+color = "#00000000"
+hide_line = false
+
+# 多个窗口分屏 / 拼满屏幕时（双栏并排、三栏、四宫格等）
+[tiled]
+enabled = true
+mode = "normal"
+color = "#00000000"
+hide_line = false
+# 触发拼满规则的窗口面积覆盖阈值 (0.50..=1.00，默认 1.0 = 100% 拼满，内置 0.5% 分屏缝隙容差)
+coverage_threshold = 1.0

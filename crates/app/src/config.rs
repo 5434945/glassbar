@@ -1,0 +1,242 @@
+use std::fs;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppearanceMode {
+    Clear,
+    Acrylic,
+    Blur,
+    Opaque,
+    Normal,
+}
+
+impl AppearanceMode {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Clear => "全透明 (Clear)",
+            Self::Acrylic => "亚克力 (Acrylic)",
+            Self::Blur => "毛玻璃模糊 (Blur)",
+            Self::Opaque => "纯色 (Opaque)",
+            Self::Normal => "系统默认 (Normal)",
+        }
+    }
+
+    pub fn hides_xaml_background(self) -> bool {
+        !matches!(self, Self::Normal)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleConfig {
+    pub mode: AppearanceMode,
+    /// Color in `#AARRGGBB` hex format (e.g. `#00000000` for clear, `#20000000` for light dark acrylic).
+    pub color: String,
+    pub hide_line: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaximizedRuleConfig {
+    /// When `false`, maximized windows follow `desktop` style (taskbar stays transparent).
+    pub enabled: bool,
+    pub mode: AppearanceMode,
+    pub color: String,
+    pub hide_line: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TiledRuleConfig {
+    /// When `false`, tiled/split-screen windows follow `desktop` style.
+    pub enabled: bool,
+    pub mode: AppearanceMode,
+    pub color: String,
+    pub hide_line: bool,
+    /// Minimum fraction of the monitor work area covered by visible windows (0.50..=1.00, default 1.00 = 100%).
+    #[serde(default = "default_coverage_threshold")]
+    pub coverage_threshold: f32,
+}
+
+fn default_coverage_threshold() -> f32 {
+    1.0
+}
+
+impl Default for TiledRuleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: AppearanceMode::Normal,
+            color: "#00000000".to_string(),
+            hide_line: false,
+            coverage_threshold: default_coverage_threshold(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    pub desktop: RuleConfig,
+    pub maximized: MaximizedRuleConfig,
+    #[serde(default)]
+    pub tiled: TiledRuleConfig,
+    /// Blur / frosted glass intensity (0..=100, default 40).
+    /// - 0..=20: Light DWM blur-behind (vivid wallpaper colors)
+    /// - 21..=100: Deep frosted acrylic blur with smoothly scaled frost opacity
+    #[serde(default = "default_blur_strength")]
+    pub blur_strength: u8,
+    /// Automatically keep Windows `EnableTransparency = 1` if remote tools (e.g. UU远程) disable it.
+    pub guard_transparency: bool,
+}
+
+fn default_blur_strength() -> u8 {
+    40
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            desktop: RuleConfig {
+                mode: AppearanceMode::Clear,
+                color: "#00000000".to_string(),
+                hide_line: true,
+            },
+            maximized: MaximizedRuleConfig {
+                enabled: false,
+                mode: AppearanceMode::Normal,
+                color: "#00000000".to_string(),
+                hide_line: false,
+            },
+            tiled: TiledRuleConfig::default(),
+            blur_strength: default_blur_strength(),
+            guard_transparency: true,
+        }
+    }
+}
+
+impl Config {
+    pub fn config_path() -> PathBuf {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                return dir.join("config.toml");
+            }
+        }
+        PathBuf::from("config.toml")
+    }
+
+    pub fn load_or_create() -> Self {
+        let path = Self::config_path();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(cfg) = toml::from_str::<Config>(&raw) {
+                return cfg;
+            }
+        }
+        let cfg = Self::default();
+        let _ = cfg.save();
+        cfg
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::config_path();
+        let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let header = "# GlassBar 配置文件 (Windows 11 原生 Rust 任务栏透明工具)\n\
+                      # mode 可选: \"clear\" | \"acrylic\" | \"blur\" | \"opaque\" | \"normal\"\n\
+                      # color 格式: \"#AARRGGBB\" (例如 \"#00000000\" 全透, \"#30000000\" 浅黑半透)\n\n";
+        fs::write(&path, format!("{header}{body}")).map_err(|e| e.to_string())
+    }
+}
+
+/// Parses `#AARRGGBB` (or `#RRGGBB`) into `(a, r, g, b)`.
+pub fn parse_hex_argb(hex: &str) -> (u8, u8, u8, u8) {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() == 8 {
+        let a = u8::from_str_radix(&s[0..2], 16).unwrap_or(0);
+        let r = u8::from_str_radix(&s[2..4], 16).unwrap_or(0);
+        let g = u8::from_str_radix(&s[4..6], 16).unwrap_or(0);
+        let b = u8::from_str_radix(&s[6..8], 16).unwrap_or(0);
+        (a, r, g, b)
+    } else if s.len() == 6 {
+        let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(0);
+        let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(0);
+        let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(0);
+        (0xFF, r, g, b)
+    } else {
+        (0, 0, 0, 0)
+    }
+}
+
+/// Resolves `(effective_mode, 0xAABBGGRR)` for `SetWindowCompositionAttribute`.
+/// For `Blur` and `Acrylic`, maps `blur_strength` (0..=100) smoothly across visually-verified
+/// DWM blur & frosted-acrylic levels (never turning black on Win11 26H2).
+pub fn resolve_dwm_policy(
+    hex: &str,
+    mode: AppearanceMode,
+    light_theme: bool,
+    blur_strength: u8,
+) -> (AppearanceMode, u32) {
+    let (a, r, g, b) = parse_hex_argb(hex);
+    let is_default_zero = a <= 1 && r == 0 && g == 0 && b == 0;
+    let s = blur_strength.min(100);
+
+    let (eff_mode, ea, er, eg, eb) = match mode {
+        AppearanceMode::Normal => (AppearanceMode::Normal, 0, 0, 0, 0),
+        AppearanceMode::Clear => (AppearanceMode::Clear, a, r, g, b),
+        AppearanceMode::Blur => {
+            if s <= 20 {
+                // Light pure DWM blur-behind (preserves vivid wallpaper hues)
+                (AppearanceMode::Blur, 0, 0, 0, 0)
+            } else {
+                // Smoothly scale deep frosted blur alpha from 0x01 (at 21..=40) up to 0x8C (at 100)
+                let frost_a: u8 = if s <= 40 {
+                    // 21..=40: ultra-clear deep blur (0x01 -> 0x08)
+                    (1 + ((s as u32 - 21) * 7) / 19) as u8
+                } else {
+                    // 41..=100: standard -> heavy -> ultra frosted (0x0A -> 0x8C)
+                    (10 + ((s as u32 - 40) * 130) / 60) as u8
+                };
+                let (tr, tg, tb) = if is_default_zero {
+                    if light_theme {
+                        (0xFF, 0xFF, 0xFF)
+                    } else {
+                        (0x20, 0x20, 0x24)
+                    }
+                } else {
+                    (r, g, b)
+                };
+                (AppearanceMode::Acrylic, frost_a.max(1), tr, tg, tb)
+            }
+        }
+        AppearanceMode::Acrylic => {
+            let (tr, tg, tb) = if is_default_zero {
+                if light_theme {
+                    (0xFF, 0xFF, 0xFF)
+                } else {
+                    (0x20, 0x20, 0x24)
+                }
+            } else {
+                (r, g, b)
+            };
+            let frost_a: u8 = if is_default_zero {
+                // Map 0..=100 smoothly from airy glass (0x08) to deep frost (0x90)
+                (8 + ((s as u32) * 136) / 100) as u8
+            } else {
+                a.max(1)
+            };
+            (AppearanceMode::Acrylic, frost_a, tr, tg, tb)
+        }
+        AppearanceMode::Opaque => {
+            if is_default_zero {
+                if light_theme {
+                    (AppearanceMode::Opaque, 0xFF, 0xF3, 0xF3, 0xF3)
+                } else {
+                    (AppearanceMode::Opaque, 0xFF, 0x20, 0x20, 0x20)
+                }
+            } else {
+                (AppearanceMode::Opaque, 0xFF, r, g, b)
+            }
+        }
+    };
+
+    let abgr = ((ea as u32) << 24) | ((eb as u32) << 16) | ((eg as u32) << 8) | (er as u32);
+    (eff_mode, abgr)
+}

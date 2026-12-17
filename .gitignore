@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.exp
+*.lib
+*.res
+
+# Local runtime deployment & personal configuration
+/dist/
+config.toml
+
+# Editor / OS junk
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
