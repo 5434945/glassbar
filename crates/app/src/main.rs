@@ -19,7 +19,8 @@ use crate::dwm::{
     apply_accent, enumerate_taskbars, find_taskbar_explorer_pid, inspect_monitor_windows, wide,
 };
 use crate::guard::{
-    ensure_system_transparency, is_system_light_theme, read_system_transparency, set_auto_start,
+    detect_windows_version, ensure_system_transparency, is_system_light_theme,
+    read_system_transparency, set_auto_start,
 };
 use crate::tap_client::{ensure_injected, send_command};
 
@@ -73,17 +74,39 @@ fn main() {
 fn handle_cli(args: &[String]) -> Result<(), String> {
     match args[0].as_str() {
         "--status" => {
+            let win_ver = detect_windows_version();
             let pid = find_taskbar_explorer_pid().ok_or("未找到 Shell_TrayWnd (explorer.exe)")?;
             let trans = read_system_transparency();
+            println!("OS: {}", win_ver.label());
+            println!(
+                "Engine: {}",
+                if win_ver.uses_xaml_taskbar() {
+                    "Win11 XAML TAP + DWM"
+                } else {
+                    "Win10 Pure DWM (no TAP required)"
+                }
+            );
             println!("Explorer PID: {pid}");
             println!("EnableTransparency: {:?}", trans);
-            match send_command(pid, TapCommand::Ping) {
-                Ok(p) => println!("TAP Status: {}", p.trim()),
-                Err(e) => println!("TAP Status: 未连接 ({e})"),
+            if win_ver.uses_xaml_taskbar() {
+                match send_command(pid, TapCommand::Ping) {
+                    Ok(p) => println!("TAP Status: {}", p.trim()),
+                    Err(e) => println!("TAP Status: 未连接 ({e})"),
+                }
+            } else {
+                println!("TAP Status: 已跳过 (Win10 原生 DWM 任务栏，无需注入)");
             }
             Ok(())
         }
         "--dump" => {
+            let win_ver = detect_windows_version();
+            if !win_ver.uses_xaml_taskbar() {
+                println!(
+                    "OS: {} — Windows 10 使用原生 Win32/DWM 任务栏，无 XAML BackgroundFill 节点，无需注入 TAP。",
+                    win_ver.label()
+                );
+                return Ok(());
+            }
             let pid = find_taskbar_explorer_pid().ok_or("未找到 Shell_TrayWnd (explorer.exe)")?;
             let pong = ensure_injected(pid)?;
             println!("PING: {}", pong.trim());
@@ -92,6 +115,7 @@ fn handle_cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "--apply" => {
+            let win_ver = detect_windows_version();
             let mode_str = args.get(1).map(|s| s.as_str()).unwrap_or("acrylic");
             let mode = match mode_str {
                 "clear" => AppearanceMode::Clear,
@@ -110,36 +134,47 @@ fn handle_cli(args: &[String]) -> Result<(), String> {
                 .and_then(|s| s.parse::<u8>().ok())
                 .unwrap_or(cfg.blur_strength);
             let pid = find_taskbar_explorer_pid().ok_or("未找到 Shell_TrayWnd (explorer.exe)")?;
-            let pong = ensure_injected(pid)?;
-            println!("TAP: {}", pong.trim());
+            if win_ver.uses_xaml_taskbar() {
+                let pong = ensure_injected(pid)?;
+                println!("TAP: {}", pong.trim());
+            }
             for tb in enumerate_taskbars() {
                 apply_accent(tb.hwnd, mode, color, light, blur_strength);
             }
-            let bg_mode = if mode.hides_xaml_background() {
-                TapBgMode::Hide
+            if win_ver.uses_xaml_taskbar() {
+                let bg_mode = if mode.hides_xaml_background() {
+                    TapBgMode::Hide
+                } else {
+                    TapBgMode::Normal
+                };
+                let resp = send_command(
+                    pid,
+                    TapCommand::Set {
+                        bg_mode,
+                        hide_line: mode.hides_xaml_background(),
+                        argb: 0,
+                        luminosity_pct: 0,
+                    },
+                )?;
+                println!("APPLY ({mode:?}, blur={blur_strength}%): {}", resp.trim());
             } else {
-                TapBgMode::Normal
-            };
-            let resp = send_command(
-                pid,
-                TapCommand::Set {
-                    bg_mode,
-                    hide_line: mode.hides_xaml_background(),
-                    argb: 0,
-                    luminosity_pct: 0,
-                },
-            )?;
-            println!("APPLY ({mode:?}, blur={blur_strength}%): {}", resp.trim());
+                println!(
+                    "APPLY (Win10 Pure DWM, {mode:?}, blur={blur_strength}%): OK"
+                );
+            }
             Ok(())
         }
         "--restore" => {
+            let win_ver = detect_windows_version();
             let light = is_system_light_theme();
             for tb in enumerate_taskbars() {
                 apply_accent(tb.hwnd, AppearanceMode::Normal, "#00000000", light, 40);
             }
-            if let Some(pid) = find_taskbar_explorer_pid() {
-                if let Ok(resp) = send_command(pid, TapCommand::Restore) {
-                    println!("RESTORE: {}", resp.trim());
+            if win_ver.uses_xaml_taskbar() {
+                if let Some(pid) = find_taskbar_explorer_pid() {
+                    if let Ok(resp) = send_command(pid, TapCommand::Restore) {
+                        println!("RESTORE: {}", resp.trim());
+                    }
                 }
             }
             println!("任务栏已还原。");

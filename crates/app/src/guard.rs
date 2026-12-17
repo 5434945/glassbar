@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LPARAM, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, KEY_READ, KEY_SET_VALUE,
@@ -21,6 +22,76 @@ use crate::dwm::wide;
 const PERSONALIZE_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const AUTO_START_VALUE_NAME: &str = "GlassBar";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub build: u32,
+}
+
+impl WindowsVersion {
+    /// Returns `true` on Windows 11 (Build 22000+) and newer.
+    pub fn is_win11(self) -> bool {
+        self.major > 10 || (self.major == 10 && self.build >= 22000)
+    }
+
+    /// Windows 11 renders the taskbar background in a XAML Island (`BackgroundFill`),
+    /// whereas Windows 10 uses native Win32/DWM composition directly (no TAP DLL required).
+    pub fn uses_xaml_taskbar(self) -> bool {
+        self.is_win11()
+    }
+
+    pub fn label(self) -> String {
+        if self.is_win11() {
+            format!("Windows 11 (Build {})", self.build)
+        } else if self.major == 10 {
+            format!("Windows 10 (Build {})", self.build)
+        } else {
+            format!("Windows {}.{} (Build {})", self.major, self.minor, self.build)
+        }
+    }
+}
+
+#[repr(C)]
+struct RtlOsVersionInfoW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+}
+
+type PfnRtlGetVersion = unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32;
+
+/// Queries the real OS build number via `ntdll!RtlGetVersion` (unaffected by manifest shims).
+pub fn detect_windows_version() -> WindowsVersion {
+    unsafe {
+        let ntdll = wide("ntdll.dll");
+        let hmod = GetModuleHandleW(ntdll.as_ptr());
+        if !hmod.is_null() {
+            if let Some(proc) = GetProcAddress(hmod, b"RtlGetVersion\0".as_ptr()) {
+                let rtl_get_version: PfnRtlGetVersion = std::mem::transmute(proc);
+                let mut info: RtlOsVersionInfoW = std::mem::zeroed();
+                info.dw_os_version_info_size = std::mem::size_of::<RtlOsVersionInfoW>() as u32;
+                if rtl_get_version(&mut info) == 0 {
+                    return WindowsVersion {
+                        major: info.dw_major_version,
+                        minor: info.dw_minor_version,
+                        build: info.dw_build_number,
+                    };
+                }
+            }
+        }
+    }
+    // Safe fallback if ntdll lookup ever fails
+    WindowsVersion {
+        major: 10,
+        minor: 0,
+        build: 22000,
+    }
+}
 
 /// Reads `SystemUsesLightTheme` (`true` = Light taskbar, `false` = Dark taskbar).
 pub fn is_system_light_theme() -> bool {
@@ -228,5 +299,28 @@ pub fn set_auto_start(enable: bool) -> Result<(), String> {
         } else {
             Err(format!("RegSet/Delete failed: {op_res}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_win10_and_win11_builds_accurately() {
+        let win10_22h2 = WindowsVersion { major: 10, minor: 0, build: 19045 };
+        assert!(!win10_22h2.is_win11());
+        assert!(!win10_22h2.uses_xaml_taskbar());
+
+        let win11_21h2 = WindowsVersion { major: 10, minor: 0, build: 22000 };
+        assert!(win11_21h2.is_win11());
+        assert!(win11_21h2.uses_xaml_taskbar());
+
+        let win11_26h2 = WindowsVersion { major: 10, minor: 0, build: 26300 };
+        assert!(win11_26h2.is_win11());
+        assert!(win11_26h2.uses_xaml_taskbar());
+
+        let live = detect_windows_version();
+        assert!(live.major >= 10 && live.build >= 10240);
     }
 }

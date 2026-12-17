@@ -6,8 +6,9 @@
 *.lib
 *.res
 
-# Local runtime deployment & personal configuration
+# Local runtime deployment, personal config & compat reports
 /dist/
+/compat-reports/
 config.toml
 
 # Editor / OS junk

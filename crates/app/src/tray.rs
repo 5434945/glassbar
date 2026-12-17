@@ -42,8 +42,8 @@ use crate::dwm::{
     find_taskbar_explorer_pid, inspect_monitor_windows, wide, TaskbarWindow,
 };
 use crate::guard::{
-    ensure_system_transparency, is_auto_start_enabled, is_system_light_theme, set_auto_start,
-    spawn_transparency_guard,
+    detect_windows_version, ensure_system_transparency, is_auto_start_enabled,
+    is_system_light_theme, set_auto_start, spawn_transparency_guard,
 };
 use crate::tap_client::{ensure_injected, send_command};
 
@@ -117,6 +117,7 @@ struct AppState {
     last_config_mtime: Option<SystemTime>,
     guard_flag: Arc<AtomicBool>,
     explorer_pid: Option<u32>,
+    use_xaml_tap: bool,
     tap_connected: bool,
     last_tap_state: Option<(TapBgMode, bool, u32, u8)>,
     /// Reusable taskbar list buffer + cached `(hwnd, mode, abgr)` to avoid redundant DWM calls & heap churn.
@@ -222,6 +223,7 @@ pub fn run_tray_app(config: Config) -> Result<(), String> {
         let initial_mode = config.desktop.mode;
         let light_theme = is_system_light_theme();
         let last_config_mtime = read_config_mtime();
+        let use_xaml_tap = detect_windows_version().uses_xaml_taskbar();
 
         APP.with(|cell| {
             *cell.borrow_mut() = Some(AppState {
@@ -232,7 +234,8 @@ pub fn run_tray_app(config: Config) -> Result<(), String> {
                 last_config_mtime,
                 guard_flag,
                 explorer_pid: None,
-                tap_connected: false,
+                use_xaml_tap,
+                tap_connected: !use_xaml_tap,
                 last_tap_state: None,
                 taskbars_buf: Vec::with_capacity(4),
                 per_tb_decisions: Vec::with_capacity(4),
@@ -247,7 +250,7 @@ pub fn run_tray_app(config: Config) -> Result<(), String> {
             });
         });
 
-        add_tray_icon(hwnd, icon, "GlassBar - Win11 任务栏透明工具");
+        add_tray_icon(hwnd, icon, "GlassBar - 任务栏透明工具");
 
         APP.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
@@ -332,12 +335,17 @@ impl AppState {
             return;
         };
 
-        if self.explorer_pid != Some(pid) || !self.tap_connected || force_tap {
+        if self.explorer_pid != Some(pid) || (self.use_xaml_tap && !self.tap_connected) || force_tap
+        {
             let pid_changed = self.explorer_pid != Some(pid);
             self.explorer_pid = Some(pid);
             self.last_tap_state = None;
             self.last_accents.clear();
-            self.tap_connected = ensure_injected(pid).is_ok();
+            self.tap_connected = if self.use_xaml_tap {
+                ensure_injected(pid).is_ok()
+            } else {
+                true
+            };
             if pid_changed || self.explorer_hook.is_null() {
                 self.hook_explorer_pid(pid);
             }
@@ -452,11 +460,12 @@ impl AppState {
 
         for i in 0..self.per_tb_decisions.len() {
             let (key, orig_mode, orig_abgr) = self.per_tb_decisions[i];
-            let (eff_mode, eff_abgr) = if any_hide_bg && orig_mode == AppearanceMode::Normal {
-                (AppearanceMode::Opaque, native_fallback_abgr)
-            } else {
-                (orig_mode, orig_abgr)
-            };
+            let (eff_mode, eff_abgr) =
+                if self.use_xaml_tap && any_hide_bg && orig_mode == AppearanceMode::Normal {
+                    (AppearanceMode::Opaque, native_fallback_abgr)
+                } else {
+                    (orig_mode, orig_abgr)
+                };
 
             let unchanged = self
                 .last_accents
@@ -478,23 +487,25 @@ impl AppState {
             TapBgMode::Normal
         };
 
-        if let Some(pid) = self.explorer_pid {
-            let next_tap_state = (desired_bg_mode, desired_hide_line, 0u32, 0u8);
-            if force_tap || self.last_tap_state != Some(next_tap_state) {
-                let res = send_command(
-                    pid,
-                    TapCommand::Set {
-                        bg_mode: desired_bg_mode,
-                        hide_line: desired_hide_line,
-                        argb: 0,
-                        luminosity_pct: 0,
-                    },
-                );
-                if res.is_ok() {
-                    self.tap_connected = true;
-                    self.last_tap_state = Some(next_tap_state);
-                } else {
-                    self.tap_connected = false;
+        if self.use_xaml_tap {
+            if let Some(pid) = self.explorer_pid {
+                let next_tap_state = (desired_bg_mode, desired_hide_line, 0u32, 0u8);
+                if force_tap || self.last_tap_state != Some(next_tap_state) {
+                    let res = send_command(
+                        pid,
+                        TapCommand::Set {
+                            bg_mode: desired_bg_mode,
+                            hide_line: desired_hide_line,
+                            argb: 0,
+                            luminosity_pct: 0,
+                        },
+                    );
+                    if res.is_ok() {
+                        self.tap_connected = true;
+                        self.last_tap_state = Some(next_tap_state);
+                    } else {
+                        self.tap_connected = false;
+                    }
                 }
             }
         }
@@ -512,8 +523,10 @@ impl AppState {
                 self.config.blur_strength,
             );
         }
-        if let Some(pid) = self.explorer_pid.or_else(find_taskbar_explorer_pid) {
-            let _ = send_command(pid, TapCommand::Restore);
+        if self.use_xaml_tap {
+            if let Some(pid) = self.explorer_pid.or_else(find_taskbar_explorer_pid) {
+                let _ = send_command(pid, TapCommand::Restore);
+            }
         }
         self.last_tap_state = None;
     }
@@ -626,8 +639,8 @@ unsafe extern "system" fn wnd_proc(
     if Some(msg) == taskbar_created && msg != 0 {
         APP.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
-                add_tray_icon(st.hwnd, st.icon, "GlassBar - Win11 任务栏透明工具");
-                st.tap_connected = false;
+                add_tray_icon(st.hwnd, st.icon, "GlassBar - 任务栏透明工具");
+                st.tap_connected = !st.use_xaml_tap;
                 st.reconnect_and_apply(true);
                 trim_working_set();
             }
@@ -703,17 +716,19 @@ unsafe extern "system" fn wnd_proc(
                         st.watchdog_ticks = st.watchdog_ticks.wrapping_add(1);
                         let cfg_reloaded = st.reload_config_if_changed(false);
                         let cur_pid = find_taskbar_explorer_pid();
-                        if cur_pid != st.explorer_pid || !st.tap_connected {
+                        if cur_pid != st.explorer_pid || (st.use_xaml_tap && !st.tap_connected) {
                             st.reconnect_and_apply(true);
                             trim_working_set();
                         } else {
                             // Lightweight DWM accent self-heal + hot-reload apply + 30s TAP ping & idle trim
                             st.apply_all_taskbars(cfg_reloaded, true);
                             if st.watchdog_ticks % 6 == 0 {
-                                if let Some(pid) = cur_pid {
-                                    if send_command(pid, TapCommand::Ping).is_err() {
-                                        st.tap_connected = false;
-                                        st.reconnect_and_apply(true);
+                                if st.use_xaml_tap {
+                                    if let Some(pid) = cur_pid {
+                                        if send_command(pid, TapCommand::Ping).is_err() {
+                                            st.tap_connected = false;
+                                            st.reconnect_and_apply(true);
+                                        }
                                     }
                                 }
                                 trim_working_set();

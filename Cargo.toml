@@ -7,10 +7,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
-description = "Lightweight native Rust Windows 11 (22H2–26H2) taskbar transparency & frosted blur utility"
+description = "Lightweight native Rust Windows 10 & Windows 11 (21H2–26H2) taskbar transparency & frosted blur utility"
 repository = "https://github.com/5434945/glassbar"
 
 [profile.release]

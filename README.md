@@ -4,12 +4,12 @@
 
 # GlassBar
 
-**极轻、极稳的纯原生 Rust Windows 11 任务栏透明与毛玻璃工具**
+**极轻、极稳的纯原生 Rust Windows 10 / 11 任务栏透明与毛玻璃工具**
 
-*Lightweight, rock-solid native Rust taskbar transparency & frosted blur utility for Windows 11 (22H2 – 26H2)*
+*Lightweight, rock-solid native Rust taskbar transparency & frosted blur utility for Windows 10 & Windows 11 (21H2 – 26H2)*
 
 [![Rust](https://img.shields.io/badge/Rust-1.80%2B-orange?logo=rust)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/Windows%2011-22H2%20~%2026H2-0078D4?logo=windows11)](https://www.microsoft.com/windows)
+[![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011%20(21H2~26H2)-0078D4?logo=windows11)](https://www.microsoft.com/windows)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 </div>
@@ -23,7 +23,7 @@ Windows 11（特别是 24H2 / 25H2 / 26H2 Build 26300+）更新任务栏 XAML �
 **GlassBar** 从零使用纯原生 Rust + Win32 / COM / XAML Diagnostics API 重写，**零 Electron / WebView2 / WinUI3 / .NET 依赖**，专为现代 Windows 11 打造：
 
 - **极致轻量**：主程序 `glassbar.exe` 约 **400 KB**，注入模块 `glassbar_tap.dll` 约 **150 KB**；常驻后台工作集内存 **< 1 MB**（私有提交 **~1.8 MB**），静置 **0% CPU**，并主动禁用 IMM32 / TSF 输入法注入，杜绝第三方输入法挂钩导致的内存膨胀。
-- **精准适配 Win11 26H2**：通过官方 `InitializeXamlDiagnosticsEx` + `IXamlDiagnostics` + `CoreDispatcher::RunAsync` 在 XAML UI 线程精准定位任务栏 `BackgroundFill` / `BackgroundStroke`，不依赖脆弱的父容器层级，所有 COM 回调与后台线程均有 `catch_unwind` 兜底，绝不拖垮 `explorer.exe`。
+- **精准适配 Win10 与全版本 Win11**：通过 `ntdll!RtlGetVersion` 自动识别系统内核版本——**Windows 11（Build 22000+，含 24H2/25H2/26H2）** 使用官方 `InitializeXamlDiagnosticsEx` + `IXamlDiagnostics` + `CoreDispatcher::RunAsync` 精准隐藏 `BackgroundFill` / `BackgroundStroke`；**Windows 10（Build < 22000）** 自动切换为纯原生 DWM 合成模式，零注入开销，且所有 COM 回调与后台线程均有 `catch_unwind` 兜底，绝不拖垮 `explorer.exe`。
 - **5 种外观模式 + 5 档毛玻璃雾度调节**：支持全透明（Clear）、毛玻璃模糊（Blur）、亚克力磨砂（Acrylic）、纯色（Opaque）与系统默认（Normal）；毛玻璃支持 **20% / 40% / 60% / 80% / 100%** 平滑调节，并针对任务栏点击获焦场景做了 0ms 重绘补偿，点击任务栏永不变黑。
 - **三套独立状态规则**：分别支持 **常规桌面**、**窗口最大化**、**分屏 / 拼满屏幕（双栏并排、三栏、四宫格等）** 独立样式；采用零堆分配的 2D X-Sweep 矩形并集算法计算屏幕覆盖率（默认 100% 拼满触发，内置 0.5% 分屏缝隙容差），支持多显示器独立判定。
 - **全面自愈与守护**：
@@ -161,11 +161,15 @@ glassbar/
 
 ---
 
-## 测试与图标生成
+## 测试、多版本兼容验证与图标生成
 
 ```powershell
-# 运行单元测试（含 2D 分屏并集面积计算验证）
+# 运行单元测试（含 2D 分屏并集面积与 Win10/Win11 版本判定验证）
 cargo test --workspace
+
+# 一键跨版本兼容性验收（适用于 Win10 / Win11 实机或虚拟机）
+# 自动采集系统 Build、--status/--dump、测试 5 种模式点击与失焦像素，并输出对比长图与 Markdown 报告
+powershell -ExecutionPolicy Bypass -File tools/compat_verify.ps1
 
 # 重新生成多分辨率 Fluent 图标 (需 Python 3，零第三方依赖)
 python tools/gen_icon.py
@@ -173,6 +177,8 @@ python tools/gen_icon.py
 # 运行 50 轮稳定性与零泄漏压测（需先部署 dist/）
 powershell -ExecutionPolicy Bypass -File tools/stress_test.ps1
 ```
+
+如你在其他 Windows 10/11 版本或 Insider 预览版上进行了测试，欢迎通过 [Compatibility Report](../../issues/new?template=compatibility.yml) 提交 `compat_verify.ps1` 的报告与截图！
 
 ---
 
