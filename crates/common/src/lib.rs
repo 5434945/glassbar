@@ -44,11 +44,13 @@ pub enum TapCommand {
     /// - `hide_line`: hide `BackgroundStroke` (1px top divider line)
     /// - `argb`: `#AARRGGBB` tint color (used by `Acrylic`; `A` maps to `TintOpacity`)
     /// - `luminosity_pct`: `0..=100` mapped to `IAcrylicBrush2::TintLuminosityOpacity`
+    /// - `duration_ms`: `0` for immediate apply, or `> 0` for Apple-eased smooth opacity transition
     Set {
         bg_mode: TapBgMode,
         hide_line: bool,
         argb: u32,
         luminosity_pct: u8,
+        duration_ms: u16,
     },
     /// Restore all modified XAML elements to original Windows defaults
     Restore,
@@ -65,13 +67,15 @@ impl TapCommand {
                 hide_line,
                 argb,
                 luminosity_pct,
+                duration_ms,
             } => {
                 format!(
-                    "SET {} {} {:08X} {}\n",
+                    "SET {} {} {:08X} {} {}\n",
                     bg_mode as u8,
                     u8::from(hide_line),
                     argb,
-                    luminosity_pct.min(100)
+                    luminosity_pct.min(100),
+                    duration_ms
                 )
             }
             TapCommand::Restore => "RESTORE\n".to_string(),
@@ -97,14 +101,94 @@ impl TapCommand {
                     .and_then(|s| s.parse::<u8>().ok())
                     .unwrap_or(28)
                     .min(100);
+                let duration_ms = parts
+                    .next()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(0)
+                    .min(2000);
                 Some(TapCommand::Set {
                     bg_mode: TapBgMode::from_u8(bg_raw),
                     hide_line,
                     argb,
                     luminosity_pct,
+                    duration_ms,
                 })
             }
             _ => None,
         }
+    }
+}
+
+/// Apple-style Ease-Out curve: exact `cubic-bezier(0.25, 1.0, 0.50, 1.0)`.
+/// Delivers instant initial response (~68% progress in first 25% of duration, ~90% at 50%)
+/// followed by a silky, critically-damped landing with zero overshoot.
+#[inline]
+pub fn apple_ease_out(t: f64) -> f64 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    const X1: f64 = 0.25;
+    const Y1: f64 = 1.0;
+    const X2: f64 = 0.50;
+    const Y2: f64 = 1.0;
+
+    // Solve B_x(u) = t via 5 Newton-Raphson iterations (accurate to < 1e-7)
+    let mut u = t;
+    for _ in 0..5 {
+        let inv = 1.0 - u;
+        let x = 3.0 * inv * inv * u * X1 + 3.0 * inv * u * u * X2 + u * u * u;
+        let dx = 3.0 * inv * inv * X1
+            + 6.0 * inv * u * (X2 - X1)
+            + 3.0 * u * u * (1.0 - X2);
+        if dx.abs() < 1e-7 {
+            break;
+        }
+        u = (u - (x - t) / dx).clamp(0.0, 1.0);
+    }
+    let inv = 1.0 - u;
+    (3.0 * inv * inv * u * Y1 + 3.0 * inv * u * u * Y2 + u * u * u).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apple_ease_out_is_monotonic_and_fast_out_slow_in() {
+        assert_eq!(apple_ease_out(0.0), 0.0);
+        assert_eq!(apple_ease_out(1.0), 1.0);
+        let q1 = apple_ease_out(0.25);
+        let mid = apple_ease_out(0.5);
+        let q3 = apple_ease_out(0.75);
+        assert!(q1 > 0.60 && q1 < 0.80, "q1={q1}");
+        assert!(mid > 0.85 && mid < 0.96, "mid={mid}");
+        assert!(q3 > 0.96 && q3 < 1.0, "q3={q3}");
+        assert!(q1 < mid && mid < q3);
+    }
+
+    #[test]
+    fn tap_command_roundtrips_with_and_without_duration() {
+        let cmd = TapCommand::Set {
+            bg_mode: TapBgMode::Hide,
+            hide_line: true,
+            argb: 0,
+            luminosity_pct: 0,
+            duration_ms: 280,
+        };
+        assert_eq!(TapCommand::decode(&cmd.encode()), Some(cmd));
+        // Backward-compatible 4-arg format defaults duration_ms to 0
+        assert_eq!(
+            TapCommand::decode("SET 1 1 00000000 0"),
+            Some(TapCommand::Set {
+                bg_mode: TapBgMode::Hide,
+                hide_line: true,
+                argb: 0,
+                luminosity_pct: 0,
+                duration_ms: 0,
+            })
+        );
     }
 }

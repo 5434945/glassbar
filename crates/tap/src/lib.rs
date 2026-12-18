@@ -16,13 +16,13 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use glassbar_common::{
-    pipe_name_for_pid, TapBgMode, TapCommand, TAP_CLSID_DATA1, TAP_CLSID_DATA2, TAP_CLSID_DATA3,
-    TAP_CLSID_DATA4,
+    apple_ease_out, pipe_name_for_pid, TapBgMode, TapCommand, TAP_CLSID_DATA1, TAP_CLSID_DATA2,
+    TAP_CLSID_DATA3, TAP_CLSID_DATA4,
 };
 use windows_sys::core::{GUID, HRESULT, PCWSTR};
 use windows_sys::Win32::Foundation::{
@@ -33,7 +33,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FlushFileBuffers, ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-use windows_sys::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
+use windows_sys::Win32::System::LibraryLoader::{
+    DisableThreadLibraryCalls, GetModuleHandleW, GetProcAddress,
+};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_WAIT,
@@ -104,6 +106,9 @@ struct SharedState {
     type_map: HashMap<InstanceHandle, String>,
     interesting: HashMap<InstanceHandle, ElementInfo>,
     last_apply_status: String,
+    current_fill_opacity: f64,
+    current_stroke_opacity: f64,
+    anim_duration_ms: u16,
     dirty: bool,
 }
 
@@ -121,6 +126,9 @@ impl SharedState {
             type_map: HashMap::new(),
             interesting: HashMap::new(),
             last_apply_status: "idle".to_string(),
+            current_fill_opacity: 1.0,
+            current_stroke_opacity: 1.0,
+            anim_duration_ms: 0,
             dirty: false,
         }
     }
@@ -150,6 +158,7 @@ impl SharedState {
 struct TapRuntime {
     state: Mutex<SharedState>,
     wake: Condvar,
+    anim_gen: AtomicU64,
     worker_started: AtomicBool,
 }
 
@@ -159,8 +168,32 @@ fn runtime() -> &'static TapRuntime {
     RUNTIME.get_or_init(|| TapRuntime {
         state: Mutex::new(SharedState::new()),
         wake: Condvar::new(),
+        anim_gen: AtomicU64::new(0),
         worker_started: AtomicBool::new(false),
     })
+}
+
+/// Synchronizes animation frames to Windows DWM VSync (60/120/144/240Hz automatically)
+/// without adding a static `dwmapi.lib` dependency to `glassbar_tap.dll`.
+fn dwm_flush_or_sleep() {
+    type PfnDwmFlush = unsafe extern "system" fn() -> HRESULT;
+    static FN: OnceLock<Option<PfnDwmFlush>> = OnceLock::new();
+    let flush_fn = *FN.get_or_init(|| unsafe {
+        let name: Vec<u16> = "dwmapi.dll\0".encode_utf16().collect();
+        let hmod = GetModuleHandleW(name.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(hmod, b"DwmFlush\0".as_ptr())?;
+        Some(std::mem::transmute(proc))
+    });
+    if let Some(f) = flush_fn {
+        let hr = unsafe { f() };
+        if hr >= 0 {
+            return;
+        }
+    }
+    std::thread::sleep(Duration::from_millis(8));
 }
 
 /// Wrapper to transfer raw COM pointers to our MTA worker thread.
@@ -592,6 +625,9 @@ impl VisualTreeCallback {
 enum ApplyAction {
     /// Hide or show element via Opacity + Visibility (for `BackgroundStroke` and `BackgroundFill` Hide).
     SetHidden(bool),
+    /// Smoothly set element opacity (`0.0..=1.0`) while keeping Visible during fades,
+    /// optionally collapsing at the end of a fade-out (`collapse = true`).
+    SetOpacity { opacity: f64, collapse: bool },
     /// Restore `BackgroundFill`'s original brush (if replaced) and make visible.
     RestoreFill(InstanceHandle),
     /// Apply native WinRT `Windows.UI.Xaml.Media.AcrylicBrush(HostBackdrop)` to `BackgroundFill.Fill`.
@@ -689,20 +725,29 @@ impl DispatchedApply {
     }
 }
 
-unsafe fn set_ui_element_visibility(inspectable: *mut c_void, hide: bool) -> String {
+unsafe fn set_ui_element_opacity(
+    inspectable: *mut c_void,
+    opacity: f64,
+    collapse: bool,
+) -> String {
     let ui_elem = match com_query_interface(inspectable, &IID_IUI_ELEMENT) {
         Ok(p) => p,
         Err(hr) => return format!("qi_uielem=0x{:08X}", hr as u32),
     };
     let vtbl = *(ui_elem as *const *const IUIElementVtbl);
-    let opacity = if hide { 0.0f64 } else { 1.0f64 };
-    let visibility = if hide { 1i32 } else { 0i32 }; // 0=Visible, 1=Collapsed
+    let clamped = opacity.clamp(0.0, 1.0);
+    let visibility = if collapse { 1i32 } else { 0i32 }; // 0=Visible, 1=Collapsed
 
-    let hr_op = ((*vtbl).put_opacity)(ui_elem, opacity);
+    // Set opacity BEFORE toggling visibility so fading in from Collapsed never flashes 100% opaque.
+    let hr_op = ((*vtbl).put_opacity)(ui_elem, clamped);
     let hr_vis = ((*vtbl).put_visibility)(ui_elem, visibility);
     com_release(ui_elem);
 
     format!("op=0x{:08X},vis=0x{:08X}", hr_op as u32, hr_vis as u32)
+}
+
+unsafe fn set_ui_element_visibility(inspectable: *mut c_void, hide: bool) -> String {
+    set_ui_element_opacity(inspectable, if hide { 0.0 } else { 1.0 }, hide)
 }
 
 unsafe fn create_boxed_double(value: f64) -> Option<*mut c_void> {
@@ -794,6 +839,9 @@ unsafe fn create_host_backdrop_acrylic_brush(
 unsafe fn apply_action_on_ui_thread(inspectable: *mut c_void, action: ApplyAction) -> String {
     match action {
         ApplyAction::SetHidden(hide) => set_ui_element_visibility(inspectable, hide),
+        ApplyAction::SetOpacity { opacity, collapse } => {
+            set_ui_element_opacity(inspectable, opacity, collapse)
+        }
         ApplyAction::RestoreFill(handle) => {
             // If we previously replaced BackgroundFill.Fill, restore the original brush first
             let saved_ptr = runtime()
@@ -970,10 +1018,10 @@ fn run_tap_workers(vts_send: SendPtr, diag_send: SendPtr) {
         run_pipe_server(diag_for_ipc);
     });
 
-    // Apply loop: wakes whenever visual tree elements appear or change
+    // Apply & Apple-eased opacity animation loop: wakes on demand, 0% CPU when idle.
     let rt = runtime();
     loop {
-        let should_apply = {
+        let (desired, duration_ms, start_fill, start_stroke, fills, strokes, gen) = {
             let mut guard = match rt.state.lock() {
                 Ok(g) => g,
                 Err(_) => break,
@@ -985,11 +1033,154 @@ fn run_tap_workers(vts_send: SendPtr, diag_send: SendPtr) {
                 };
             }
             guard.dirty = false;
-            true
+            let gen = rt.anim_gen.load(Ordering::SeqCst);
+            (
+                guard.desired,
+                guard.anim_duration_ms,
+                guard.current_fill_opacity,
+                guard.current_stroke_opacity,
+                guard.bg_fills.iter().copied().collect::<Vec<_>>(),
+                guard.bg_strokes.iter().copied().collect::<Vec<_>>(),
+                gen,
+            )
         };
 
-        if should_apply {
+        let target_fill = if matches!(desired.bg_mode, TapBgMode::Hide) {
+            0.0
+        } else {
+            1.0
+        };
+        let target_stroke = if desired.hide_line { 0.0 } else { 1.0 };
+
+        let needs_anim = duration_ms > 0
+            && !matches!(desired.bg_mode, TapBgMode::Acrylic)
+            && (!fills.is_empty() || !strokes.is_empty())
+            && ((target_fill - start_fill).abs() >= 0.005
+                || (target_stroke - start_stroke).abs() >= 0.005);
+
+        if !needs_anim {
             apply_current_state(diag_ptr);
+            continue;
+        }
+
+        // Smooth, VSync-aligned, interruptible Apple Ease-Out opacity transition
+        let mut last_fill = start_fill;
+        let mut last_stroke = start_stroke;
+        let start_time = Instant::now();
+        let dur_ms_f = duration_ms as f64;
+
+        // Prime Visible at opacity=0 before frame 1 when fading in from Collapsed (zero flash)
+        if (target_fill - start_fill).abs() >= 0.005 && start_fill <= 0.001 {
+            for &h in &fills {
+                let _ = unsafe {
+                    apply_handle_via_diagnostics(
+                        diag_ptr,
+                        h,
+                        ApplyAction::SetOpacity {
+                            opacity: 0.0,
+                            collapse: false,
+                        },
+                    )
+                };
+            }
+        }
+        if (target_stroke - start_stroke).abs() >= 0.005 && start_stroke <= 0.001 {
+            for &h in &strokes {
+                let _ = unsafe {
+                    apply_handle_via_diagnostics(
+                        diag_ptr,
+                        h,
+                        ApplyAction::SetOpacity {
+                            opacity: 0.0,
+                            collapse: false,
+                        },
+                    )
+                };
+            }
+        }
+
+        let mut dead_fills = Vec::new();
+        let mut dead_strokes = Vec::new();
+
+        loop {
+            if rt.anim_gen.load(Ordering::SeqCst) != gen {
+                // Interrupted by a newer target: seamlessly retarget from current opacity!
+                break;
+            }
+
+            dwm_flush_or_sleep();
+
+            if rt.anim_gen.load(Ordering::SeqCst) != gen {
+                break;
+            }
+
+            let elapsed_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+            let t = (elapsed_ms / dur_ms_f).clamp(0.0, 1.0);
+            let eased = apple_ease_out(t);
+            let cur_fill = start_fill + (target_fill - start_fill) * eased;
+            let cur_stroke = start_stroke + (target_stroke - start_stroke) * eased;
+            let is_final = t >= 1.0;
+
+            if is_final || (cur_fill - last_fill).abs() >= 0.004 {
+                let collapse = is_final && target_fill <= 0.001;
+                for &h in &fills {
+                    let res = unsafe {
+                        apply_handle_via_diagnostics(
+                            diag_ptr,
+                            h,
+                            ApplyAction::SetOpacity {
+                                opacity: cur_fill,
+                                collapse,
+                            },
+                        )
+                    };
+                    if res.starts_with("get_insp=") && !dead_fills.contains(&h) {
+                        dead_fills.push(h);
+                    }
+                }
+                last_fill = cur_fill;
+            }
+
+            if is_final || (cur_stroke - last_stroke).abs() >= 0.004 {
+                let collapse = is_final && target_stroke <= 0.001;
+                for &h in &strokes {
+                    let res = unsafe {
+                        apply_handle_via_diagnostics(
+                            diag_ptr,
+                            h,
+                            ApplyAction::SetOpacity {
+                                opacity: cur_stroke,
+                                collapse,
+                            },
+                        )
+                    };
+                    if res.starts_with("get_insp=") && !dead_strokes.contains(&h) {
+                        dead_strokes.push(h);
+                    }
+                }
+                last_stroke = cur_stroke;
+            }
+
+            if let Ok(mut st) = rt.state.lock() {
+                st.current_fill_opacity = last_fill;
+                st.current_stroke_opacity = last_stroke;
+                if is_final {
+                    for &h in &dead_fills {
+                        st.bg_fills.remove(&h);
+                    }
+                    for &h in &dead_strokes {
+                        st.bg_strokes.remove(&h);
+                    }
+                    st.last_apply_status = format!(
+                        "anim_done(fill={:.2},stroke={:.2},{}ms)",
+                        last_fill, last_stroke, duration_ms
+                    );
+                }
+            }
+
+            if is_final {
+                break;
+            }
         }
     }
 }
@@ -1044,6 +1235,12 @@ fn apply_current_state(diag_ptr: *mut c_void) {
         for h in dead_strokes {
             st.bg_strokes.remove(&h);
         }
+        st.current_fill_opacity = if matches!(desired.bg_mode, TapBgMode::Hide) {
+            0.0
+        } else {
+            1.0
+        };
+        st.current_stroke_opacity = if desired.hide_line { 0.0 } else { 1.0 };
         st.last_apply_status = if log_parts.is_empty() {
             "no_targets_yet".to_string()
         } else {
@@ -1129,29 +1326,44 @@ fn handle_pipe_client(pipe: HANDLE, diag_ptr: *mut c_void) {
             hide_line,
             argb,
             luminosity_pct,
+            duration_ms,
         }) => {
-            if let Ok(mut st) = runtime().state.lock() {
+            let rt = runtime();
+            rt.anim_gen.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut st) = rt.state.lock() {
                 st.desired = DesiredState {
                     bg_mode,
                     hide_line,
                     argb,
                     luminosity_pct,
                 };
+                st.anim_duration_ms = duration_ms;
+                if duration_ms > 0 {
+                    st.dirty = true;
+                }
             }
-            apply_current_state(diag_ptr);
-            let status = runtime()
-                .state
-                .lock()
-                .map(|s| s.last_apply_status.clone())
-                .unwrap_or_default();
-            format!("OK {status}\n")
+            if duration_ms > 0 {
+                rt.wake.notify_all();
+                format!("OK anim({duration_ms}ms)\n")
+            } else {
+                apply_current_state(diag_ptr);
+                let status = rt
+                    .state
+                    .lock()
+                    .map(|s| s.last_apply_status.clone())
+                    .unwrap_or_default();
+                format!("OK {status}\n")
+            }
         }
         Some(TapCommand::Restore) => {
-            if let Ok(mut st) = runtime().state.lock() {
+            let rt = runtime();
+            rt.anim_gen.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut st) = rt.state.lock() {
                 st.desired = DesiredState::default();
+                st.anim_duration_ms = 0;
             }
             apply_current_state(diag_ptr);
-            let status = runtime()
+            let status = rt
                 .state
                 .lock()
                 .map(|s| s.last_apply_status.clone())

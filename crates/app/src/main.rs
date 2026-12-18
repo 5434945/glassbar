@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod animator;
 mod config;
 mod dwm;
 mod guard;
@@ -154,6 +155,7 @@ fn handle_cli(args: &[String]) -> Result<(), String> {
                         hide_line: mode.hides_xaml_background(),
                         argb: 0,
                         luminosity_pct: 0,
+                        duration_ms: 0,
                     },
                 )?;
                 println!("APPLY ({mode:?}, blur={blur_strength}%): {}", resp.trim());

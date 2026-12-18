@@ -36,10 +36,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_THEMECHANGED, WM_TIMER, WM_USER, WM_WTSSESSION_CHANGE, WNDCLASSW,
 };
 
+use crate::animator::{DwmAnimator, DwmTarget};
 use crate::config::{resolve_dwm_policy, AppearanceMode, Config};
 use crate::dwm::{
-    apply_accent, apply_accent_abgr, enumerate_taskbars, enumerate_taskbars_into,
-    find_taskbar_explorer_pid, inspect_monitor_windows, wide, TaskbarWindow,
+    apply_accent, enumerate_taskbars, enumerate_taskbars_into, find_taskbar_explorer_pid,
+    inspect_monitor_windows, wide, TaskbarWindow,
 };
 use crate::guard::{
     detect_windows_version, ensure_system_transparency, is_auto_start_enabled,
@@ -52,7 +53,11 @@ const WM_REFRESH_NOW: u32 = WM_APP + 10;
 const TIMER_DEBOUNCE: usize = 1;
 const TIMER_WATCHDOG: usize = 2;
 const TIMER_RESUME_REFRESH: usize = 3;
+const TIMER_FAST_UPDATE: usize = 4;
 const TRAY_ICON_ID: u32 = 1;
+
+const FAST_EVENT_MS: u32 = 16;
+const RESIZE_DEBOUNCE_MS: u32 = 45;
 
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -120,12 +125,14 @@ struct AppState {
     use_xaml_tap: bool,
     tap_connected: bool,
     last_tap_state: Option<(TapBgMode, bool, u32, u8)>,
-    /// Reusable taskbar list buffer + cached `(hwnd, mode, abgr)` to avoid redundant DWM calls & heap churn.
+    /// Reusable taskbar list buffer + VSync DWM animator (0% CPU when idle).
     taskbars_buf: Vec<TaskbarWindow>,
     per_tb_decisions: Vec<(usize, AppearanceMode, u32)>,
-    last_accents: Vec<(usize, AppearanceMode, u32)>,
+    dwm_targets_buf: Vec<DwmTarget>,
+    animator: DwmAnimator,
     active_rule: ActiveRule,
     active_mode: AppearanceMode,
+    prev_blur_strength: u8,
     light_theme: bool,
     last_tip: String,
     hooks: Vec<HWINEVENTHOOK>,
@@ -221,9 +228,11 @@ pub fn run_tray_app(config: Config) -> Result<(), String> {
         };
 
         let initial_mode = config.desktop.mode;
+        let initial_blur = config.blur_strength;
         let light_theme = is_system_light_theme();
         let last_config_mtime = read_config_mtime();
         let use_xaml_tap = detect_windows_version().uses_xaml_taskbar();
+        let animator = DwmAnimator::spawn();
 
         APP.with(|cell| {
             *cell.borrow_mut() = Some(AppState {
@@ -239,9 +248,11 @@ pub fn run_tray_app(config: Config) -> Result<(), String> {
                 last_tap_state: None,
                 taskbars_buf: Vec::with_capacity(4),
                 per_tb_decisions: Vec::with_capacity(4),
-                last_accents: Vec::with_capacity(4),
+                dwm_targets_buf: Vec::with_capacity(4),
+                animator,
                 active_rule: ActiveRule::Desktop,
                 active_mode: initial_mode,
+                prev_blur_strength: initial_blur,
                 light_theme,
                 last_tip: String::new(),
                 hooks,
@@ -274,6 +285,7 @@ pub fn run_tray_app(config: Config) -> Result<(), String> {
         let _ = WTSUnRegisterSessionNotification(hwnd);
         APP.with(|cell| {
             if let Some(mut st) = cell.borrow_mut().take() {
+                st.animator.shutdown();
                 st.restore_taskbar();
                 st.sync_hooks(false);
                 st.unhook_explorer();
@@ -340,7 +352,7 @@ impl AppState {
             let pid_changed = self.explorer_pid != Some(pid);
             self.explorer_pid = Some(pid);
             self.last_tap_state = None;
-            self.last_accents.clear();
+            self.animator.clear_cache();
             self.tap_connected = if self.use_xaml_tap {
                 ensure_injected(pid).is_ok()
             } else {
@@ -355,7 +367,7 @@ impl AppState {
             ensure_system_transparency();
         }
 
-        self.apply_all_taskbars(force_tap, true);
+        self.apply_all_taskbars(force_tap, true, false);
         self.update_tray_tooltip();
     }
 
@@ -369,23 +381,37 @@ impl AppState {
         self.guard_flag
             .store(self.config.guard_transparency, Ordering::Relaxed);
         self.sync_hooks(self.config.maximized.enabled || self.config.tiled.enabled);
-        self.last_accents.clear();
         true
     }
 
-    fn apply_all_taskbars(&mut self, force_tap: bool, force_dwm: bool) {
+    fn mode_solidity_rank(mode: AppearanceMode) -> u8 {
+        match mode {
+            AppearanceMode::Clear => 0,
+            AppearanceMode::Blur => 1,
+            AppearanceMode::Acrylic => 2,
+            AppearanceMode::Opaque => 3,
+            AppearanceMode::Normal => 4,
+        }
+    }
+
+    fn apply_all_taskbars(&mut self, force_tap: bool, force_immediate: bool, animate: bool) {
         enumerate_taskbars_into(&mut self.taskbars_buf);
         if self.taskbars_buf.is_empty() {
             return;
         }
 
+        let prev_rule = self.active_rule;
+        let prev_mode = self.active_mode;
+        let prev_blur = self.prev_blur_strength;
+        let was_xaml_normal = self
+            .last_tap_state
+            .map(|(bg, _, _, _)| bg == TapBgMode::Normal)
+            .unwrap_or(false);
+
         let mut any_hide_bg = false;
         let mut desired_hide_line = false;
         let need_window_scan = self.config.maximized.enabled || self.config.tiled.enabled;
 
-        if force_tap || force_dwm {
-            self.last_accents.clear();
-        }
         self.per_tb_decisions.clear();
 
         let raw_threshold = self.config.tiled.coverage_threshold.clamp(0.50, 1.0);
@@ -449,15 +475,33 @@ impl AppState {
             self.per_tb_decisions.push((tb.hwnd as usize, eff_mode, abgr));
         }
 
-        // Pass 2: apply DWM accent per monitor.
-        // All non-Normal modes (Clear, Blur, Acrylic, Opaque) hide XAML BackgroundFill and use
-        // visually-verified SetWindowCompositionAttribute policies (flags=0 for Blur/Acrylic!).
+        self.prev_blur_strength = self.config.blur_strength;
+
+        // Pick asymmetric Apple duration: snappy enter (220ms) when solidifying/maximizing,
+        // graceful exit (280ms) when opening back to clear/frosted desktop.
+        let (enter_ms, exit_ms) = self.config.animation.effective_durations();
+        let is_entering_solid = (prev_rule == ActiveRule::Desktop && self.active_rule != ActiveRule::Desktop)
+            || Self::mode_solidity_rank(self.active_mode) > Self::mode_solidity_rank(prev_mode)
+            || (self.active_mode == prev_mode && self.config.blur_strength > prev_blur);
+        let anim_ms: u16 = if !animate || force_immediate {
+            0
+        } else if is_entering_solid {
+            enter_ms
+        } else {
+            exit_ms
+        };
+
+        let leaving_xaml_normal = self.use_xaml_tap && was_xaml_normal && any_hide_bg && anim_ms > 0;
+        let entering_xaml_normal = self.use_xaml_tap && !was_xaml_normal && !any_hide_bg && anim_ms > 0;
+
+        // Pass 2: apply or animate DWM accent per monitor via VSync DwmAnimator.
         let native_fallback_abgr: u32 = if self.light_theme {
             0xFF_F3_F3_F3
         } else {
             0xFF_20_20_20
         };
 
+        self.dwm_targets_buf.clear();
         for i in 0..self.per_tb_decisions.len() {
             let (key, orig_mode, orig_abgr) = self.per_tb_decisions[i];
             let (eff_mode, eff_abgr) =
@@ -467,19 +511,24 @@ impl AppState {
                     (orig_mode, orig_abgr)
                 };
 
-            let unchanged = self
-                .last_accents
-                .iter()
-                .any(|&(h, m, c)| h == key && m == eff_mode && c == eff_abgr);
-            if force_tap || force_dwm || !unchanged {
-                apply_accent_abgr(key as HWND, eff_mode, eff_abgr);
-                if let Some(slot) = self.last_accents.iter_mut().find(|(h, _, _)| *h == key) {
-                    *slot = (key, eff_mode, eff_abgr);
-                } else {
-                    self.last_accents.push((key, eff_mode, eff_abgr));
-                }
-            }
+            // On Win11 leaving Normal: prepare DWM underneath immediately (0ms) while XAML
+            // BackgroundFill smoothly dissolves 1.0 -> 0.0 over anim_ms (zero double-fade).
+            // On Win11 entering Normal: defer SWCA=0 until BackgroundFill finishes fading 0.0 -> 1.0.
+            let dwm_dur = if leaving_xaml_normal { 0 } else { anim_ms };
+            let defer_normal = entering_xaml_normal && eff_mode == AppearanceMode::Normal;
+
+            self.dwm_targets_buf.push(DwmTarget {
+                hwnd: key,
+                mode: eff_mode,
+                abgr: eff_abgr,
+                duration_ms: dwm_dur,
+                defer_normal,
+                light_theme: self.light_theme,
+            });
         }
+
+        self.animator
+            .set_targets(&self.dwm_targets_buf, force_immediate);
 
         let desired_bg_mode = if any_hide_bg {
             TapBgMode::Hide
@@ -498,6 +547,7 @@ impl AppState {
                             hide_line: desired_hide_line,
                             argb: 0,
                             luminosity_pct: 0,
+                            duration_ms: if force_tap { 0 } else { anim_ms },
                         },
                     );
                     if res.is_ok() {
@@ -555,7 +605,7 @@ impl AppState {
         self.guard_flag
             .store(self.config.guard_transparency, Ordering::Relaxed);
         self.sync_hooks(self.config.maximized.enabled || self.config.tiled.enabled);
-        self.apply_all_taskbars(true, true);
+        self.apply_all_taskbars(false, false, true);
         trim_working_set();
     }
 }
@@ -586,7 +636,8 @@ unsafe fn install_win_event_hooks() -> Vec<HWINEVENTHOOK> {
 }
 
 /// Fires immediately when `explorer.exe` (taskbar) gains focus (e.g. clicking the taskbar).
-/// Re-applies DWM accent immediately so Explorer cannot reset it to solid black.
+/// Re-applies the current DWM frame at 0ms so Explorer cannot reset it to solid black,
+/// without restarting any in-flight Apple transition animation.
 unsafe extern "system" fn explorer_focus_proc(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -598,7 +649,7 @@ unsafe extern "system" fn explorer_focus_proc(
 ) {
     APP.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
-            st.apply_all_taskbars(false, true);
+            st.animator.reassert_now();
         }
     });
 }
@@ -624,7 +675,12 @@ unsafe extern "system" fn win_event_proc(
             if !st.config.maximized.enabled && !st.config.tiled.enabled {
                 return;
             }
-            SetTimer(st.hwnd, TIMER_DEBOUNCE, 100, None);
+            if event == EVENT_OBJECT_LOCATIONCHANGE {
+                SetTimer(st.hwnd, TIMER_DEBOUNCE, RESIZE_DEBOUNCE_MS, None);
+            } else {
+                // Instant 16ms (1-frame) coalesced dispatch for foreground / minimize / close
+                SetTimer(st.hwnd, TIMER_FAST_UPDATE, FAST_EVENT_MS, None);
+            }
         }
     });
 }
@@ -695,11 +751,12 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_TIMER => {
-            if wparam == TIMER_DEBOUNCE {
+            if wparam == TIMER_FAST_UPDATE || wparam == TIMER_DEBOUNCE {
+                KillTimer(hwnd, TIMER_FAST_UPDATE);
                 KillTimer(hwnd, TIMER_DEBOUNCE);
                 APP.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
-                        st.apply_all_taskbars(false, true);
+                        st.apply_all_taskbars(false, false, true);
                     }
                 });
             } else if wparam == TIMER_RESUME_REFRESH {
@@ -720,8 +777,9 @@ unsafe extern "system" fn wnd_proc(
                             st.reconnect_and_apply(true);
                             trim_working_set();
                         } else {
-                            // Lightweight DWM accent self-heal + hot-reload apply + 30s TAP ping & idle trim
-                            st.apply_all_taskbars(cfg_reloaded, true);
+                            // Apply hot-reloaded config smoothly; periodically self-heal DWM & ping TAP
+                            st.apply_all_taskbars(false, false, cfg_reloaded);
+                            st.animator.reassert_now();
                             if st.watchdog_ticks % 6 == 0 {
                                 if st.use_xaml_tap {
                                     if let Some(pid) = cur_pid {

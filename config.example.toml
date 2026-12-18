@@ -39,3 +39,16 @@ color = "#00000000"
 hide_line = false
 # 触发拼满规则的窗口面积覆盖阈值 (0.50..=1.00，默认 1.0 = 100% 拼满，内置 0.5% 分屏缝隙容差)
 coverage_threshold = 1.0
+
+# 苹果风格丝滑过渡动画设置（VSync 垂直同步，可随时中断折返，静置 0% CPU）
+[animation]
+enabled = true
+# 动画预设:
+#   "apple"  - 苹果丝滑 (默认，进入 220ms / 退出 280ms，Apple Ease-Out 曲线)
+#   "snappy" - 极速灵动 (进入 140ms / 退出 180ms，高刷极脆手感)
+#   "gentle" - 柔和舒缓 (进入 320ms / 退出 420ms，慢雾渐变)
+#   "off"    - 关闭动画 (0ms 瞬切)
+preset = "apple"
+# 可选自定义时长（毫秒）；设为 0 表示使用上方 preset 默认值
+enter_ms = 0
+exit_ms = 0

@@ -74,12 +74,86 @@ impl Default for TiledRuleConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnimationPreset {
+    /// Apple-style smooth transition (enter 220ms / exit 280ms, cubic-bezier(0.25, 1, 0.5, 1)).
+    #[default]
+    Apple,
+    /// ProMotion-inspired snappy transition (enter 140ms / exit 180ms).
+    Snappy,
+    /// Gentle relaxed transition (enter 320ms / exit 420ms).
+    Gentle,
+    /// Disable transitions (0ms instant switch).
+    Off,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnimationConfig {
+    /// Enable smooth Apple-style taskbar transitions (default true).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Speed preset: "apple" | "snappy" | "gentle" | "off" (default "apple").
+    #[serde(default)]
+    pub preset: AnimationPreset,
+    /// Optional custom enter duration in ms (desktop -> maximized/tiled/solid). 0 = use preset.
+    #[serde(default)]
+    pub enter_ms: u16,
+    /// Optional custom exit duration in ms (returning to clearer desktop state). 0 = use preset.
+    #[serde(default)]
+    pub exit_ms: u16,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AnimationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            preset: AnimationPreset::Apple,
+            enter_ms: 0,
+            exit_ms: 0,
+        }
+    }
+}
+
+impl AnimationConfig {
+    /// Returns `(enter_ms, exit_ms)` clamped to safe bounds (`0..=1200`).
+    pub fn effective_durations(&self) -> (u16, u16) {
+        if !self.enabled || self.preset == AnimationPreset::Off {
+            return (0, 0);
+        }
+        let (def_enter, def_exit) = match self.preset {
+            AnimationPreset::Apple => (220u16, 280u16),
+            AnimationPreset::Snappy => (140u16, 180u16),
+            AnimationPreset::Gentle => (320u16, 420u16),
+            AnimationPreset::Off => (0u16, 0u16),
+        };
+        let enter = if self.enter_ms > 0 {
+            self.enter_ms.min(1200)
+        } else {
+            def_enter
+        };
+        let exit = if self.exit_ms > 0 {
+            self.exit_ms.min(1200)
+        } else {
+            def_exit
+        };
+        (enter, exit)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub desktop: RuleConfig,
     pub maximized: MaximizedRuleConfig,
     #[serde(default)]
     pub tiled: TiledRuleConfig,
+    /// Apple-style transition animation settings (configured in `config.toml`).
+    #[serde(default)]
+    pub animation: AnimationConfig,
     /// Blur / frosted glass intensity (0..=100, default 40).
     /// - 0..=20: Light DWM blur-behind (vivid wallpaper colors)
     /// - 21..=100: Deep frosted acrylic blur with smoothly scaled frost opacity
@@ -108,6 +182,7 @@ impl Default for Config {
                 hide_line: false,
             },
             tiled: TiledRuleConfig::default(),
+            animation: AnimationConfig::default(),
             blur_strength: default_blur_strength(),
             guard_transparency: true,
         }
@@ -139,9 +214,10 @@ impl Config {
     pub fn save(&self) -> Result<(), String> {
         let path = Self::config_path();
         let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let header = "# GlassBar 配置文件 (Windows 11 原生 Rust 任务栏透明工具)\n\
+        let header = "# GlassBar 配置文件 (Windows 10/11 原生 Rust 任务栏透明工具)\n\
                       # mode 可选: \"clear\" | \"acrylic\" | \"blur\" | \"opaque\" | \"normal\"\n\
-                      # color 格式: \"#AARRGGBB\" (例如 \"#00000000\" 全透, \"#30000000\" 浅黑半透)\n\n";
+                      # color 格式: \"#AARRGGBB\" (例如 \"#00000000\" 全透, \"#30000000\" 浅黑半透)\n\
+                      # animation.preset 可选: \"apple\" (苹果丝滑 220/280ms) | \"snappy\" (140/180ms) | \"gentle\" (320/420ms) | \"off\"\n\n";
         fs::write(&path, format!("{header}{body}")).map_err(|e| e.to_string())
     }
 }
