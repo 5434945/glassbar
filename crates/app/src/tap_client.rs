@@ -15,7 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+use windows_sys::Win32::System::Pipes::{PeekNamedPipe, WaitNamedPipeW};
 
 use crate::dwm::wide;
 
@@ -48,9 +48,17 @@ pub fn tap_dll_path() -> Result<PathBuf, String> {
 }
 
 /// Sends a single command over the per-PID named pipe and returns the response string.
+///
+/// Never blocks indefinitely: the reply is polled with `PeekNamedPipe` against a deadline
+/// (600ms for normal commands, 3s for `DUMP`), so a hung Explorer UI thread can no longer
+/// freeze the tray message loop.
 pub fn send_command(explorer_pid: u32, cmd: TapCommand) -> Result<String, String> {
     let pipe_path = pipe_name_for_pid(explorer_pid);
     let wpipe = wide(&pipe_path);
+    let timeout_ms: u64 = match cmd {
+        TapCommand::Dump => 3000,
+        _ => 600,
+    };
 
     unsafe {
         let _ = WaitNamedPipeW(wpipe.as_ptr(), 300);
@@ -87,24 +95,52 @@ pub fn send_command(explorer_pid: u32, cmd: TapCommand) -> Result<String, String
 
         let mut resp = Vec::new();
         let mut buf = [0u8; 4096];
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let mut timed_out = false;
         loop {
-            let mut read_n = 0u32;
-            let ok_r = ReadFile(
+            let mut avail: u32 = 0;
+            let ok_peek = PeekNamedPipe(
                 handle,
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                &mut read_n,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                &mut avail,
                 ptr::null_mut(),
             );
-            if ok_r == FALSE || read_n == 0 {
+            if ok_peek == FALSE {
+                // Server closed its end after writing the full reply -> done.
                 break;
             }
-            resp.extend_from_slice(&buf[..read_n as usize]);
-            if resp.len() >= 65536 {
+            if avail > 0 {
+                let to_read = avail.min(buf.len() as u32);
+                let mut read_n = 0u32;
+                let ok_r = ReadFile(handle, buf.as_mut_ptr(), to_read, &mut read_n, ptr::null_mut());
+                if ok_r == FALSE || read_n == 0 {
+                    break;
+                }
+                resp.extend_from_slice(&buf[..read_n as usize]);
+                if resp.len() >= 65536 {
+                    break;
+                }
+                continue;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                timed_out = true;
                 break;
+            }
+            // Spin-yield for the first ~3ms (typical reply < 1ms), then back off to 1ms sleeps.
+            if now.duration_since(start) < Duration::from_millis(3) {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
         CloseHandle(handle);
+        if timed_out && resp.is_empty() {
+            return Err(format!("pipe reply timeout ({timeout_ms}ms)"));
+        }
         Ok(String::from_utf8_lossy(&resp).to_string())
     }
 }
@@ -129,7 +165,8 @@ pub fn ensure_injected(explorer_pid: u32) -> Result<String, String> {
             ));
         }
 
-        let proc = match GetProcAddress(hmod, b"InitializeXamlDiagnosticsEx\0".as_ptr()) {
+        let proc = match GetProcAddress(hmod, c"InitializeXamlDiagnosticsEx".as_ptr() as *const u8)
+        {
             Some(p) => p,
             None => {
                 FreeLibrary(hmod);

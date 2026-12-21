@@ -43,17 +43,13 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
 use crate::xamlom::{
-    bstr_to_string, com_add_ref, com_query_interface, com_release, guid_eq, IAcrylicBrush2Vtbl,
-    IAcrylicBrushFactoryVtbl, IAcrylicBrushVtbl, IClassFactoryVtbl, ICoreDispatcherVtbl,
-    IDependencyObjectVtbl, IDispatchedHandlerVtbl, IObjectWithSiteVtbl, IPropertyValueStaticsVtbl,
-    IShapeVtbl, IUIElementVtbl, IUnknownVtbl, IVisualTreeService2Vtbl,
-    IVisualTreeServiceCallback2Vtbl, IXamlDiagnosticsVtbl, InstanceHandle, OwnedHString,
-    ParentChildRelation, ro_get_activation_factory, VisualElement, VisualElementState,
-    VisualMutationType, WinRtColor, IID_IACRYLIC_BRUSH, IID_IACRYLIC_BRUSH2,
-    IID_IACRYLIC_BRUSH_FACTORY, IID_IAGILE_OBJECT, IID_IBRUSH, IID_ICLASS_FACTORY,
-    IID_ICORE_DISPATCHER, IID_IDEPENDENCY_OBJECT, IID_IDISPATCHED_HANDLER, IID_IOBJECT_WITH_SITE,
-    IID_IPROPERTY_VALUE_STATICS, IID_ISHAPE, IID_IUI_ELEMENT, IID_IUNKNOWN,
-    IID_IVISUAL_TREE_SERVICE, IID_IVISUAL_TREE_SERVICE_CALLBACK,
+    bstr_to_string, com_add_ref, com_query_interface, com_release, guid_eq, IClassFactoryVtbl,
+    ICoreDispatcherVtbl, IDependencyObjectVtbl, IDispatchedHandlerVtbl, IObjectWithSiteVtbl,
+    IUIElementVtbl, IUnknownVtbl, IVisualTreeService2Vtbl, IVisualTreeServiceCallback2Vtbl,
+    IXamlDiagnosticsVtbl, InstanceHandle, ParentChildRelation, VisualElement, VisualElementState,
+    VisualMutationType, IID_IAGILE_OBJECT, IID_ICLASS_FACTORY, IID_ICORE_DISPATCHER,
+    IID_IDEPENDENCY_OBJECT, IID_IDISPATCHED_HANDLER, IID_IOBJECT_WITH_SITE, IID_IUI_ELEMENT,
+    IID_IUNKNOWN, IID_IVISUAL_TREE_SERVICE, IID_IVISUAL_TREE_SERVICE_CALLBACK,
     IID_IVISUAL_TREE_SERVICE_CALLBACK2, IID_IXAML_DIAGNOSTICS,
 };
 
@@ -68,23 +64,10 @@ const TAP_CLSID: GUID = GUID {
 // Global TAP Runtime State
 // ============================================================================
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct DesiredState {
     bg_mode: TapBgMode,
     hide_line: bool,
-    argb: u32,
-    luminosity_pct: u8,
-}
-
-impl Default for DesiredState {
-    fn default() -> Self {
-        Self {
-            bg_mode: TapBgMode::Normal,
-            hide_line: false,
-            argb: 0x28F5F8FF,
-            luminosity_pct: 28,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -98,9 +81,6 @@ struct SharedState {
     desired: DesiredState,
     bg_fills: HashSet<InstanceHandle>,
     bg_strokes: HashSet<InstanceHandle>,
-    /// Original `BackgroundFill.Fill` COM `IBrush*` saved before first Acrylic replacement
-    /// so returning to `Normal` restores Windows' native theme-bound brush losslessly.
-    orig_fills: HashMap<InstanceHandle, SendPtr>,
     /// Tracks parent links for visual tree nodes (bounded to prevent unbounded growth in long-lived explorer.exe).
     parent_map: HashMap<InstanceHandle, InstanceHandle>,
     type_map: HashMap<InstanceHandle, String>,
@@ -121,7 +101,6 @@ impl SharedState {
             desired: DesiredState::default(),
             bg_fills: HashSet::new(),
             bg_strokes: HashSet::new(),
-            orig_fills: HashMap::new(),
             parent_map: HashMap::new(),
             type_map: HashMap::new(),
             interesting: HashMap::new(),
@@ -159,6 +138,8 @@ struct TapRuntime {
     state: Mutex<SharedState>,
     wake: Condvar,
     anim_gen: AtomicU64,
+    /// True while the worker is inside an opacity animation loop.
+    anim_active: AtomicBool,
     worker_started: AtomicBool,
 }
 
@@ -169,8 +150,20 @@ fn runtime() -> &'static TapRuntime {
         state: Mutex::new(SharedState::new()),
         wake: Condvar::new(),
         anim_gen: AtomicU64::new(0),
+        anim_active: AtomicBool::new(false),
         worker_started: AtomicBool::new(false),
     })
+}
+
+/// Cancels any in-flight animation and waits (bounded) until the worker has stopped
+/// writing frames, so an immediate apply/restore can never be overwritten by a stale frame.
+fn cancel_animation_and_wait() {
+    let rt = runtime();
+    rt.anim_gen.fetch_add(1, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_millis(150);
+    while rt.anim_active.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Synchronizes animation frames to Windows DWM VSync (60/120/144/240Hz automatically)
@@ -184,8 +177,11 @@ fn dwm_flush_or_sleep() {
         if hmod.is_null() {
             return None;
         }
-        let proc = GetProcAddress(hmod, b"DwmFlush\0".as_ptr())?;
-        Some(std::mem::transmute(proc))
+        let proc = GetProcAddress(hmod, c"DwmFlush".as_ptr() as *const u8)?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            PfnDwmFlush,
+        >(proc))
     });
     if let Some(f) = flush_fn {
         let hr = unsafe { f() };
@@ -205,6 +201,7 @@ unsafe impl Send for SendPtr {}
 // ============================================================================
 
 #[no_mangle]
+#[allow(clippy::missing_safety_doc)]
 pub unsafe extern "system" fn DllMain(
     hinst: HMODULE,
     reason: u32,
@@ -218,6 +215,7 @@ pub unsafe extern "system" fn DllMain(
 }
 
 #[no_mangle]
+#[allow(clippy::missing_safety_doc)]
 pub unsafe extern "system" fn DllGetClassObject(
     rclsid: *const GUID,
     riid: *const GUID,
@@ -583,19 +581,15 @@ impl VisualTreeCallback {
                         } else if is_rect
                             && name == "BackgroundStroke"
                             && st.is_in_taskbar_tree(element.handle)
+                            && st.bg_strokes.insert(element.handle)
                         {
-                            if st.bg_strokes.insert(element.handle) {
-                                st.dirty = true;
-                                rt.wake.notify_all();
-                            }
+                            st.dirty = true;
+                            rt.wake.notify_all();
                         }
                     }
                     VisualMutationType::Remove => {
                         st.bg_fills.remove(&element.handle);
                         st.bg_strokes.remove(&element.handle);
-                        if let Some(orig) = st.orig_fills.remove(&element.handle) {
-                            com_release(orig.0);
-                        }
                         st.parent_map.remove(&element.handle);
                         st.type_map.remove(&element.handle);
                         st.interesting.remove(&element.handle);
@@ -628,14 +622,6 @@ enum ApplyAction {
     /// Smoothly set element opacity (`0.0..=1.0`) while keeping Visible during fades,
     /// optionally collapsing at the end of a fade-out (`collapse = true`).
     SetOpacity { opacity: f64, collapse: bool },
-    /// Restore `BackgroundFill`'s original brush (if replaced) and make visible.
-    RestoreFill(InstanceHandle),
-    /// Apply native WinRT `Windows.UI.Xaml.Media.AcrylicBrush(HostBackdrop)` to `BackgroundFill.Fill`.
-    SetAcrylic {
-        handle: InstanceHandle,
-        argb: u32,
-        luminosity_pct: u8,
-    },
 }
 
 #[repr(C)]
@@ -750,160 +736,11 @@ unsafe fn set_ui_element_visibility(inspectable: *mut c_void, hide: bool) -> Str
     set_ui_element_opacity(inspectable, if hide { 0.0 } else { 1.0 }, hide)
 }
 
-unsafe fn create_boxed_double(value: f64) -> Option<*mut c_void> {
-    let hstr = OwnedHString::from_str("Windows.Foundation.PropertyValue").ok()?;
-    let mut factory: *mut c_void = ptr::null_mut();
-    let hr = ro_get_activation_factory(hstr.0, &IID_IPROPERTY_VALUE_STATICS, &mut factory);
-    if hr < 0 || factory.is_null() {
-        return None;
-    }
-    let vtbl = *(factory as *const *const IPropertyValueStaticsVtbl);
-    let mut boxed: *mut c_void = ptr::null_mut();
-    let hr2 = ((*vtbl).create_double)(factory, value, &mut boxed);
-    com_release(factory);
-    if hr2 >= 0 && !boxed.is_null() {
-        Some(boxed)
-    } else {
-        None
-    }
-}
-
-/// Creates a native WinRT `Windows.UI.Xaml.Media.AcrylicBrush` configured with
-/// `BackgroundSource = HostBackdrop` on the XAML UI thread.
-unsafe fn create_host_backdrop_acrylic_brush(
-    argb: u32,
-    luminosity_pct: u8,
-) -> Result<*mut c_void, String> {
-    let hstr = OwnedHString::from_str("Windows.UI.Xaml.Media.AcrylicBrush")
-        .map_err(|hr| format!("hstr=0x{:08X}", hr as u32))?;
-    let mut factory: *mut c_void = ptr::null_mut();
-    let hr_fac = ro_get_activation_factory(hstr.0, &IID_IACRYLIC_BRUSH_FACTORY, &mut factory);
-    if hr_fac < 0 || factory.is_null() {
-        return Err(format!("ro_fac=0x{:08X}", hr_fac as u32));
-    }
-
-    let fac_vtbl = *(factory as *const *const IAcrylicBrushFactoryVtbl);
-    let mut inner: *mut c_void = ptr::null_mut();
-    let mut inst: *mut c_void = ptr::null_mut();
-    let hr_cr = ((*fac_vtbl).create_instance)(factory, ptr::null_mut(), &mut inner, &mut inst);
-    com_release(factory);
-    if !inner.is_null() {
-        com_release(inner);
-    }
-    if hr_cr < 0 || inst.is_null() {
-        return Err(format!("create_acrylic=0x{:08X}", hr_cr as u32));
-    }
-
-    let acrylic = match com_query_interface(inst, &IID_IACRYLIC_BRUSH) {
-        Ok(p) => p,
-        Err(hr) => {
-            com_release(inst);
-            return Err(format!("qi_acrylic=0x{:08X}", hr as u32));
-        }
-    };
-
-    let a = ((argb >> 24) & 0xFF) as u8;
-    let r = ((argb >> 16) & 0xFF) as u8;
-    let g = ((argb >> 8) & 0xFF) as u8;
-    let b = (argb & 0xFF) as u8;
-    let tint_opacity = (a as f64) / 255.0;
-
-    let vtbl = *(acrylic as *const *const IAcrylicBrushVtbl);
-    let _ = ((*vtbl).put_background_source)(acrylic, 0); // AcrylicBackgroundSource::HostBackdrop
-    let _ = ((*vtbl).put_tint_color)(acrylic, WinRtColor { a: 255, r, g, b });
-    let _ = ((*vtbl).put_tint_opacity)(acrylic, tint_opacity);
-    let _ = ((*vtbl).put_always_use_fallback)(acrylic, 0);
-    com_release(acrylic);
-
-    // Optional IAcrylicBrush2::TintLuminosityOpacity keeps glass crisp & airy instead of milky
-    if let Ok(acrylic2) = com_query_interface(inst, &IID_IACRYLIC_BRUSH2) {
-        if let Some(boxed_lum) = create_boxed_double((luminosity_pct as f64) / 100.0) {
-            let vtbl2 = *(acrylic2 as *const *const IAcrylicBrush2Vtbl);
-            let _ = ((*vtbl2).put_tint_luminosity_opacity)(acrylic2, boxed_lum);
-            com_release(boxed_lum);
-        }
-        com_release(acrylic2);
-    }
-
-    let brush = match com_query_interface(inst, &IID_IBRUSH) {
-        Ok(p) => p,
-        Err(hr) => {
-            com_release(inst);
-            return Err(format!("qi_brush=0x{:08X}", hr as u32));
-        }
-    };
-    com_release(inst);
-    Ok(brush)
-}
-
 unsafe fn apply_action_on_ui_thread(inspectable: *mut c_void, action: ApplyAction) -> String {
     match action {
         ApplyAction::SetHidden(hide) => set_ui_element_visibility(inspectable, hide),
         ApplyAction::SetOpacity { opacity, collapse } => {
             set_ui_element_opacity(inspectable, opacity, collapse)
-        }
-        ApplyAction::RestoreFill(handle) => {
-            // If we previously replaced BackgroundFill.Fill, restore the original brush first
-            let saved_ptr = runtime()
-                .state
-                .lock()
-                .ok()
-                .and_then(|st| st.orig_fills.get(&handle).map(|p| p.0));
-            let mut fill_msg = String::new();
-            if let Some(orig_brush) = saved_ptr {
-                if let Ok(shape) = com_query_interface(inspectable, &IID_ISHAPE) {
-                    let vtbl = *(shape as *const *const IShapeVtbl);
-                    let hr = ((*vtbl).put_fill)(shape, orig_brush);
-                    com_release(shape);
-                    fill_msg = format!("restore_fill=0x{:08X},", hr as u32);
-                }
-            }
-            let vis_msg = set_ui_element_visibility(inspectable, false);
-            format!("{fill_msg}{vis_msg}")
-        }
-        ApplyAction::SetAcrylic {
-            handle,
-            argb,
-            luminosity_pct,
-        } => {
-            let shape = match com_query_interface(inspectable, &IID_ISHAPE) {
-                Ok(p) => p,
-                Err(hr) => return format!("qi_shape=0x{:08X}", hr as u32),
-            };
-            let shape_vtbl = *(shape as *const *const IShapeVtbl);
-
-            // Save original Fill brush once per handle before first replacement
-            let already_saved = runtime()
-                .state
-                .lock()
-                .ok()
-                .map(|st| st.orig_fills.contains_key(&handle))
-                .unwrap_or(false);
-            if !already_saved {
-                let mut orig_brush: *mut c_void = ptr::null_mut();
-                let hr_get = ((*shape_vtbl).get_fill)(shape, &mut orig_brush);
-                if hr_get >= 0 && !orig_brush.is_null() {
-                    if let Ok(mut st) = runtime().state.lock() {
-                        st.orig_fills.entry(handle).or_insert(SendPtr(orig_brush));
-                    } else {
-                        com_release(orig_brush);
-                    }
-                }
-            }
-
-            let brush = match create_host_backdrop_acrylic_brush(argb, luminosity_pct) {
-                Ok(b) => b,
-                Err(e) => {
-                    com_release(shape);
-                    return e;
-                }
-            };
-            let hr_put = ((*shape_vtbl).put_fill)(shape, brush);
-            com_release(brush);
-            com_release(shape);
-
-            let vis_msg = set_ui_element_visibility(inspectable, false);
-            format!("acrylic_fill=0x{:08X},{vis_msg}", hr_put as u32)
         }
     }
 }
@@ -1053,7 +890,6 @@ fn run_tap_workers(vts_send: SendPtr, diag_send: SendPtr) {
         let target_stroke = if desired.hide_line { 0.0 } else { 1.0 };
 
         let needs_anim = duration_ms > 0
-            && !matches!(desired.bg_mode, TapBgMode::Acrylic)
             && (!fills.is_empty() || !strokes.is_empty())
             && ((target_fill - start_fill).abs() >= 0.005
                 || (target_stroke - start_stroke).abs() >= 0.005);
@@ -1102,6 +938,7 @@ fn run_tap_workers(vts_send: SendPtr, diag_send: SendPtr) {
         let mut dead_fills = Vec::new();
         let mut dead_strokes = Vec::new();
 
+        rt.anim_active.store(true, Ordering::SeqCst);
         loop {
             if rt.anim_gen.load(Ordering::SeqCst) != gen {
                 // Interrupted by a newer target: seamlessly retarget from current opacity!
@@ -1182,6 +1019,7 @@ fn run_tap_workers(vts_send: SendPtr, diag_send: SendPtr) {
                 break;
             }
         }
+        rt.anim_active.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1204,13 +1042,8 @@ fn apply_current_state(diag_ptr: *mut c_void) {
 
     for h in fills {
         let action = match desired.bg_mode {
-            TapBgMode::Normal => ApplyAction::RestoreFill(h),
+            TapBgMode::Normal => ApplyAction::SetHidden(false),
             TapBgMode::Hide => ApplyAction::SetHidden(true),
-            TapBgMode::Acrylic => ApplyAction::SetAcrylic {
-                handle: h,
-                argb: desired.argb,
-                luminosity_pct: desired.luminosity_pct,
-            },
         };
         let res = unsafe { apply_handle_via_diagnostics(diag_ptr, h, action) };
         if res.starts_with("get_insp=") {
@@ -1324,19 +1157,16 @@ fn handle_pipe_client(pipe: HANDLE, diag_ptr: *mut c_void) {
         Some(TapCommand::Set {
             bg_mode,
             hide_line,
-            argb,
-            luminosity_pct,
             duration_ms,
         }) => {
             let rt = runtime();
-            rt.anim_gen.fetch_add(1, Ordering::SeqCst);
+            if duration_ms == 0 {
+                cancel_animation_and_wait();
+            } else {
+                rt.anim_gen.fetch_add(1, Ordering::SeqCst);
+            }
             if let Ok(mut st) = rt.state.lock() {
-                st.desired = DesiredState {
-                    bg_mode,
-                    hide_line,
-                    argb,
-                    luminosity_pct,
-                };
+                st.desired = DesiredState { bg_mode, hide_line };
                 st.anim_duration_ms = duration_ms;
                 if duration_ms > 0 {
                     st.dirty = true;
@@ -1357,7 +1187,7 @@ fn handle_pipe_client(pipe: HANDLE, diag_ptr: *mut c_void) {
         }
         Some(TapCommand::Restore) => {
             let rt = runtime();
-            rt.anim_gen.fetch_add(1, Ordering::SeqCst);
+            cancel_animation_and_wait();
             if let Ok(mut st) = rt.state.lock() {
                 st.desired = DesiredState::default();
                 st.anim_duration_ms = 0;

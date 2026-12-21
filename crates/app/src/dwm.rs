@@ -57,8 +57,11 @@ fn get_swca() -> Option<PfnSetWindowCompositionAttribute> {
         if hmod.is_null() {
             return None;
         }
-        let proc = GetProcAddress(hmod, b"SetWindowCompositionAttribute\0".as_ptr())?;
-        Some(std::mem::transmute(proc))
+        let proc = GetProcAddress(hmod, c"SetWindowCompositionAttribute".as_ptr() as *const u8)?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            PfnSetWindowCompositionAttribute,
+        >(proc))
     })
 }
 
@@ -200,6 +203,26 @@ pub struct MonitorWindowState {
     /// of visible top-level windows (handles 2-way split, 3-column, 4-quadrant Snap layouts).
     pub tiled_coverage: f32,
     pub visible_window_count: usize,
+}
+
+/// Returns `true` if `hwnd` is a Windows Shell taskbar or flyout window
+/// (Start Menu, Search, Quick Settings, Notification Center, Overflow Tray).
+/// Zero heap allocations.
+pub fn is_shell_flyout_window(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 128];
+    let len = get_class_name_buf(hwnd, &mut buf);
+    let cls = &buf[..len];
+    utf16_eq_ascii(cls, "Windows.UI.Core.CoreWindow")
+        || utf16_eq_ascii(cls, "Shell_TrayWnd")
+        || utf16_eq_ascii(cls, "Shell_SecondaryTrayWnd")
+        || utf16_eq_ascii(cls, "XamlExplorerHostIslandWindow")
+        || utf16_eq_ascii(cls, "NotifyIconOverflowWindow")
+        || utf16_eq_ascii(cls, "TopLevelWindowForOverflowXamlIsland")
+        || utf16_eq_ascii(cls, "Xaml_WindowedPopupClass")
+        || utf16_eq_ascii(cls, "Shell_InputSwitchTopLevelWindow")
 }
 
 unsafe fn is_relevant_app_window(hwnd: HWND) -> bool {

@@ -71,7 +71,7 @@ pub fn detect_windows_version() -> WindowsVersion {
         let ntdll = wide("ntdll.dll");
         let hmod = GetModuleHandleW(ntdll.as_ptr());
         if !hmod.is_null() {
-            if let Some(proc) = GetProcAddress(hmod, b"RtlGetVersion\0".as_ptr()) {
+            if let Some(proc) = GetProcAddress(hmod, c"RtlGetVersion".as_ptr() as *const u8) {
                 let rtl_get_version: PfnRtlGetVersion = std::mem::transmute(proc);
                 let mut info: RtlOsVersionInfoW = std::mem::zeroed();
                 info.dw_os_version_info_size = std::mem::size_of::<RtlOsVersionInfoW>() as u32;

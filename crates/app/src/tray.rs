@@ -19,8 +19,8 @@ use windows_sys::Win32::System::RemoteDesktop::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
@@ -40,7 +40,7 @@ use crate::animator::{DwmAnimator, DwmTarget};
 use crate::config::{resolve_dwm_policy, AppearanceMode, Config};
 use crate::dwm::{
     apply_accent, enumerate_taskbars, enumerate_taskbars_into, find_taskbar_explorer_pid,
-    inspect_monitor_windows, wide, TaskbarWindow,
+    inspect_monitor_windows, is_shell_flyout_window, wide, TaskbarWindow,
 };
 use crate::guard::{
     detect_windows_version, ensure_system_transparency, is_auto_start_enabled,
@@ -54,10 +54,14 @@ const TIMER_DEBOUNCE: usize = 1;
 const TIMER_WATCHDOG: usize = 2;
 const TIMER_RESUME_REFRESH: usize = 3;
 const TIMER_FAST_UPDATE: usize = 4;
+const TIMER_REASSERT_1: usize = 5;
+const TIMER_REASSERT_2: usize = 6;
 const TRAY_ICON_ID: u32 = 1;
 
 const FAST_EVENT_MS: u32 = 16;
 const RESIZE_DEBOUNCE_MS: u32 = 45;
+const REASSERT_EARLY_MS: u32 = 40;
+const REASSERT_LATE_MS: u32 = 140;
 
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -120,11 +124,13 @@ struct AppState {
     taskbar_created_msg: u32,
     config: Config,
     last_config_mtime: Option<SystemTime>,
+    /// Last config parse error already shown to the user (avoid repeated balloons).
+    last_config_error: Option<String>,
     guard_flag: Arc<AtomicBool>,
     explorer_pid: Option<u32>,
     use_xaml_tap: bool,
     tap_connected: bool,
-    last_tap_state: Option<(TapBgMode, bool, u32, u8)>,
+    last_tap_state: Option<(TapBgMode, bool)>,
     /// Reusable taskbar list buffer + VSync DWM animator (0% CPU when idle).
     taskbars_buf: Vec<TaskbarWindow>,
     per_tb_decisions: Vec<(usize, AppearanceMode, u32)>,
@@ -136,9 +142,11 @@ struct AppState {
     light_theme: bool,
     last_tip: String,
     hooks: Vec<HWINEVENTHOOK>,
-    /// Dedicated explorer.exe-only foreground hook so clicking the taskbar immediately
-    /// re-applies DWM accent if Explorer resets it (zero events from games/other apps).
-    explorer_hook: HWINEVENTHOOK,
+    /// Always-on lightweight foreground hook: pins DWM accent when clicking taskbar or opening/closing
+    /// Start Menu / Search / Shell flyouts (prevents Windows Explorer from resetting Blur/Acrylic),
+    /// and dispatches fast layout checks when maximized/tiled rules are enabled.
+    foreground_hook: HWINEVENTHOOK,
+    shell_flyout_open: bool,
     watchdog_ticks: u32,
 }
 
@@ -226,6 +234,15 @@ pub fn run_tray_app(config: Config) -> Result<(), String> {
         } else {
             Vec::new()
         };
+        let foreground_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            ptr::null_mut(),
+            Some(foreground_focus_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
 
         let initial_mode = config.desktop.mode;
         let initial_blur = config.blur_strength;
@@ -241,6 +258,7 @@ pub fn run_tray_app(config: Config) -> Result<(), String> {
                 taskbar_created_msg,
                 config,
                 last_config_mtime,
+                last_config_error: None,
                 guard_flag,
                 explorer_pid: None,
                 use_xaml_tap,
@@ -256,7 +274,8 @@ pub fn run_tray_app(config: Config) -> Result<(), String> {
                 light_theme,
                 last_tip: String::new(),
                 hooks,
-                explorer_hook: ptr::null_mut(),
+                foreground_hook,
+                shell_flyout_open: false,
                 watchdog_ticks: 0,
             });
         });
@@ -288,7 +307,7 @@ pub fn run_tray_app(config: Config) -> Result<(), String> {
                 st.animator.shutdown();
                 st.restore_taskbar();
                 st.sync_hooks(false);
-                st.unhook_explorer();
+                st.unhook_foreground();
                 remove_tray_icon(st.hwnd);
                 if !st.icon.is_null() {
                     DestroyIcon(st.icon);
@@ -317,27 +336,12 @@ impl AppState {
         }
     }
 
-    fn unhook_explorer(&mut self) {
+    fn unhook_foreground(&mut self) {
         unsafe {
-            if !self.explorer_hook.is_null() {
-                UnhookWinEvent(self.explorer_hook);
-                self.explorer_hook = ptr::null_mut();
+            if !self.foreground_hook.is_null() {
+                UnhookWinEvent(self.foreground_hook);
+                self.foreground_hook = ptr::null_mut();
             }
-        }
-    }
-
-    fn hook_explorer_pid(&mut self, pid: u32) {
-        self.unhook_explorer();
-        unsafe {
-            self.explorer_hook = SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
-                ptr::null_mut(),
-                Some(explorer_focus_proc),
-                pid,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            );
         }
     }
 
@@ -349,7 +353,6 @@ impl AppState {
 
         if self.explorer_pid != Some(pid) || (self.use_xaml_tap && !self.tap_connected) || force_tap
         {
-            let pid_changed = self.explorer_pid != Some(pid);
             self.explorer_pid = Some(pid);
             self.last_tap_state = None;
             self.animator.clear_cache();
@@ -358,9 +361,6 @@ impl AppState {
             } else {
                 true
             };
-            if pid_changed || self.explorer_hook.is_null() {
-                self.hook_explorer_pid(pid);
-            }
         }
 
         if self.config.guard_transparency {
@@ -377,7 +377,32 @@ impl AppState {
             return false;
         }
         self.last_config_mtime = cur_mtime;
-        self.config = Config::load_or_create();
+        match Config::try_load() {
+            Ok(Some(cfg)) => {
+                self.config = cfg;
+                self.last_config_error = None;
+            }
+            Ok(None) => {
+                // File deleted: recreate it from the current in-memory settings (never defaults).
+                let _ = self.config.save();
+                self.last_config_mtime = read_config_mtime();
+                return false;
+            }
+            Err(msg) => {
+                // Keep running on the last valid config and NEVER overwrite the user's file.
+                if self.last_config_error.as_deref() != Some(msg.as_str()) {
+                    unsafe {
+                        show_tray_balloon(
+                            self.hwnd,
+                            "GlassBar 配置文件有误，已保留上次设置",
+                            &msg,
+                        );
+                    }
+                    self.last_config_error = Some(msg);
+                }
+                return false;
+            }
+        }
         self.guard_flag
             .store(self.config.guard_transparency, Ordering::Relaxed);
         self.sync_hooks(self.config.maximized.enabled || self.config.tiled.enabled);
@@ -405,7 +430,7 @@ impl AppState {
         let prev_blur = self.prev_blur_strength;
         let was_xaml_normal = self
             .last_tap_state
-            .map(|(bg, _, _, _)| bg == TapBgMode::Normal)
+            .map(|(bg, _)| bg == TapBgMode::Normal)
             .unwrap_or(false);
 
         let mut any_hide_bg = false;
@@ -538,15 +563,13 @@ impl AppState {
 
         if self.use_xaml_tap {
             if let Some(pid) = self.explorer_pid {
-                let next_tap_state = (desired_bg_mode, desired_hide_line, 0u32, 0u8);
+                let next_tap_state = (desired_bg_mode, desired_hide_line);
                 if force_tap || self.last_tap_state != Some(next_tap_state) {
                     let res = send_command(
                         pid,
                         TapCommand::Set {
                             bg_mode: desired_bg_mode,
                             hide_line: desired_hide_line,
-                            argb: 0,
-                            luminosity_pct: 0,
                             duration_ms: if force_tap { 0 } else { anim_ms },
                         },
                     );
@@ -612,7 +635,6 @@ impl AppState {
 
 unsafe fn install_win_event_hooks() -> Vec<HWINEVENTHOOK> {
     let ranges = [
-        (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
         (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
         (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
@@ -635,21 +657,33 @@ unsafe fn install_win_event_hooks() -> Vec<HWINEVENTHOOK> {
     hooks
 }
 
-/// Fires immediately when `explorer.exe` (taskbar) gains focus (e.g. clicking the taskbar).
-/// Re-applies the current DWM frame at 0ms so Explorer cannot reset it to solid black,
-/// without restarting any in-flight Apple transition animation.
-unsafe extern "system" fn explorer_focus_proc(
+/// Fires immediately on foreground window changes:
+/// - Clicking the taskbar or opening/closing Start Menu / Search / Quick Settings:
+///   immediately pins the current DWM accent at 0ms + 40ms + 140ms so Explorer cannot
+///   wipe Blur/Acrylic or turn the taskbar black, leaving the taskbar completely unchanged.
+/// - Normal app focus changes: triggers fast 16ms layout evaluation when maximized/tiled rules are enabled.
+unsafe extern "system" fn foreground_focus_proc(
     _hook: HWINEVENTHOOK,
     _event: u32,
-    _hwnd: HWND,
+    hwnd: HWND,
     _id_object: i32,
     _id_child: i32,
     _thread: u32,
     _time: u32,
 ) {
+    let is_shell = is_shell_flyout_window(hwnd);
     APP.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
-            st.animator.reassert_now();
+            let closing_shell = !is_shell && st.shell_flyout_open;
+            st.shell_flyout_open = is_shell;
+            if is_shell || closing_shell {
+                st.animator.reassert_now();
+                SetTimer(st.hwnd, TIMER_REASSERT_1, REASSERT_EARLY_MS, None);
+                SetTimer(st.hwnd, TIMER_REASSERT_2, REASSERT_LATE_MS, None);
+            }
+            if !is_shell && (st.config.maximized.enabled || st.config.tiled.enabled) {
+                SetTimer(st.hwnd, TIMER_FAST_UPDATE, FAST_EVENT_MS, None);
+            }
         }
     });
 }
@@ -751,7 +785,14 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_TIMER => {
-            if wparam == TIMER_FAST_UPDATE || wparam == TIMER_DEBOUNCE {
+            if wparam == TIMER_REASSERT_1 || wparam == TIMER_REASSERT_2 {
+                KillTimer(hwnd, wparam);
+                APP.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        st.animator.reassert_now();
+                    }
+                });
+            } else if wparam == TIMER_FAST_UPDATE || wparam == TIMER_DEBOUNCE {
                 KillTimer(hwnd, TIMER_FAST_UPDATE);
                 KillTimer(hwnd, TIMER_DEBOUNCE);
                 APP.with(|cell| {
@@ -1160,7 +1201,12 @@ unsafe fn handle_menu_command(hwnd: HWND, id: usize) {
         ID_OPEN_CONFIG => {
             let path = Config::config_path();
             if !path.exists() {
-                let _ = Config::load_or_create().save();
+                APP.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        let _ = st.config.save();
+                        st.last_config_mtime = read_config_mtime();
+                    }
+                });
             }
             let op = wide("open");
             let file = wide(&path.to_string_lossy());
@@ -1181,10 +1227,28 @@ unsafe fn handle_menu_command(hwnd: HWND, id: usize) {
 }
 
 fn fill_tip(buf: &mut [u16; 128], text: &str) {
+    fill_wide(buf, text);
+}
+
+fn fill_wide(buf: &mut [u16], text: &str) {
     buf.fill(0);
-    for (dst, src) in buf.iter_mut().take(127).zip(text.encode_utf16()) {
+    let max = buf.len().saturating_sub(1);
+    for (dst, src) in buf.iter_mut().take(max).zip(text.encode_utf16()) {
         *dst = src;
     }
+}
+
+/// Shows a non-blocking warning balloon/toast from the tray icon.
+unsafe fn show_tray_balloon(hwnd: HWND, title: &str, text: &str) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_ID;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_WARNING;
+    fill_wide(&mut nid.szInfoTitle, title);
+    fill_wide(&mut nid.szInfo, text);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 unsafe fn add_tray_icon(hwnd: HWND, icon: HICON, tip: &str) {

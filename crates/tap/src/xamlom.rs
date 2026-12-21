@@ -6,10 +6,8 @@
 #![allow(dead_code)]
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
 use windows_sys::core::{GUID, HRESULT, PCWSTR};
-use windows_sys::Win32::Foundation::{BOOL, E_FAIL, RECT};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::Foundation::{BOOL, RECT};
 
 pub type InstanceHandle = u64;
 pub type RawBstr = *mut u16;
@@ -26,14 +24,6 @@ pub const IID_ICORE_DISPATCHER: GUID =
     GUID::from_u128(0x60DB_2FA8_B705_4FDE_A7D6_EBBB_1891_D39E);
 pub const IID_IDISPATCHED_HANDLER: GUID =
     GUID::from_u128(0xD1F2_76C4_98D8_4636_BF49_EB79_5075_48E9);
-pub const IID_ISHAPE: GUID = GUID::from_u128(0x786F_2B75_9AA0_454D_AE06_A246_6E37_C832);
-pub const IID_IBRUSH: GUID = GUID::from_u128(0x8806_A321_1E06_422C_A1CC_0169_6559_E021);
-pub const IID_IACRYLIC_BRUSH: GUID = GUID::from_u128(0x79BB_CF4E_CD66_4F1B_A8B6_CD6D_2977_C18D);
-pub const IID_IACRYLIC_BRUSH2: GUID = GUID::from_u128(0xC964_5383_B19E_5AC0_86FF_3D90_506D_BCDA);
-pub const IID_IACRYLIC_BRUSH_FACTORY: GUID =
-    GUID::from_u128(0x81A3_2568_F6CC_4013_8363_928A_E23B_7A61);
-pub const IID_IPROPERTY_VALUE_STATICS: GUID =
-    GUID::from_u128(0x629B_DBC8_D932_4FF4_96B9_8D96_C5C1_E858);
 
 pub const IID_IVISUAL_TREE_SERVICE_CALLBACK: GUID =
     GUID::from_u128(0xAA7A_8931_80E4_4FEC_8F3B_553F_87B4_966E);
@@ -59,6 +49,7 @@ pub enum VisualMutationType {
 
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum VisualElementState {
     ErrorResolved = 0,
     ErrorResourceNotFound = 1,
@@ -362,162 +353,6 @@ pub struct ICoreDispatcherVtbl {
 pub struct IDispatchedHandlerVtbl {
     pub base: IUnknownVtbl,
     pub invoke: unsafe extern "system" fn(this: *mut c_void) -> HRESULT,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct WinRtColor {
-    pub a: u8,
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-}
-
-#[repr(C)]
-pub struct IShapeVtbl {
-    pub base: IInspectableVtbl,
-    pub get_fill: unsafe extern "system" fn(this: *mut c_void, value: *mut *mut c_void) -> HRESULT,
-    pub put_fill: unsafe extern "system" fn(this: *mut c_void, value: *mut c_void) -> HRESULT,
-}
-
-#[repr(C)]
-pub struct IAcrylicBrushVtbl {
-    pub base: IInspectableVtbl,
-    pub get_background_source:
-        unsafe extern "system" fn(this: *mut c_void, value: *mut i32) -> HRESULT,
-    pub put_background_source: unsafe extern "system" fn(this: *mut c_void, value: i32) -> HRESULT,
-    pub get_tint_color:
-        unsafe extern "system" fn(this: *mut c_void, value: *mut WinRtColor) -> HRESULT,
-    pub put_tint_color:
-        unsafe extern "system" fn(this: *mut c_void, value: WinRtColor) -> HRESULT,
-    pub get_tint_opacity:
-        unsafe extern "system" fn(this: *mut c_void, value: *mut f64) -> HRESULT,
-    pub put_tint_opacity: unsafe extern "system" fn(this: *mut c_void, value: f64) -> HRESULT,
-    pub get_tint_transition_duration:
-        unsafe extern "system" fn(this: *mut c_void, value: *mut i64) -> HRESULT,
-    pub put_tint_transition_duration:
-        unsafe extern "system" fn(this: *mut c_void, value: i64) -> HRESULT,
-    pub get_always_use_fallback:
-        unsafe extern "system" fn(this: *mut c_void, value: *mut u8) -> HRESULT,
-    pub put_always_use_fallback:
-        unsafe extern "system" fn(this: *mut c_void, value: u8) -> HRESULT,
-}
-
-#[repr(C)]
-pub struct IAcrylicBrush2Vtbl {
-    pub base: IInspectableVtbl,
-    pub get_tint_luminosity_opacity:
-        unsafe extern "system" fn(this: *mut c_void, value: *mut *mut c_void) -> HRESULT,
-    pub put_tint_luminosity_opacity:
-        unsafe extern "system" fn(this: *mut c_void, value: *mut c_void) -> HRESULT,
-}
-
-#[repr(C)]
-pub struct IAcrylicBrushFactoryVtbl {
-    pub base: IInspectableVtbl,
-    pub create_instance: unsafe extern "system" fn(
-        this: *mut c_void,
-        base_interface: *mut c_void,
-        inner_interface: *mut *mut c_void,
-        value: *mut *mut c_void,
-    ) -> HRESULT,
-}
-
-#[repr(C)]
-pub struct IPropertyValueStaticsVtbl {
-    pub base: IInspectableVtbl,
-    pub create_empty: unsafe extern "system" fn(this: *mut c_void, out: *mut *mut c_void) -> HRESULT,
-    pub create_uint8: unsafe extern "system" fn(this: *mut c_void, v: u8, out: *mut *mut c_void) -> HRESULT,
-    pub create_int16: unsafe extern "system" fn(this: *mut c_void, v: i16, out: *mut *mut c_void) -> HRESULT,
-    pub create_uint16: unsafe extern "system" fn(this: *mut c_void, v: u16, out: *mut *mut c_void) -> HRESULT,
-    pub create_int32: unsafe extern "system" fn(this: *mut c_void, v: i32, out: *mut *mut c_void) -> HRESULT,
-    pub create_uint32: unsafe extern "system" fn(this: *mut c_void, v: u32, out: *mut *mut c_void) -> HRESULT,
-    pub create_int64: unsafe extern "system" fn(this: *mut c_void, v: i64, out: *mut *mut c_void) -> HRESULT,
-    pub create_uint64: unsafe extern "system" fn(this: *mut c_void, v: u64, out: *mut *mut c_void) -> HRESULT,
-    pub create_single: unsafe extern "system" fn(this: *mut c_void, v: f32, out: *mut *mut c_void) -> HRESULT,
-    pub create_double: unsafe extern "system" fn(this: *mut c_void, v: f64, out: *mut *mut c_void) -> HRESULT,
-}
-
-type PfnWindowsCreateString =
-    unsafe extern "system" fn(*const u16, u32, *mut *mut c_void) -> HRESULT;
-type PfnWindowsDeleteString = unsafe extern "system" fn(*mut c_void) -> HRESULT;
-type PfnRoActivateInstance = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
-type PfnRoGetActivationFactory =
-    unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
-
-struct CombaseFns {
-    create_string: PfnWindowsCreateString,
-    delete_string: PfnWindowsDeleteString,
-    activate_instance: PfnRoActivateInstance,
-    get_activation_factory: PfnRoGetActivationFactory,
-}
-
-fn combase_fns() -> Option<&'static CombaseFns> {
-    static FNS: OnceLock<Option<CombaseFns>> = OnceLock::new();
-    FNS.get_or_init(|| unsafe {
-        let dll: Vec<u16> = "combase.dll\0".encode_utf16().collect();
-        let hmod = LoadLibraryW(dll.as_ptr());
-        if hmod.is_null() {
-            return None;
-        }
-        let create_string = GetProcAddress(hmod, b"WindowsCreateString\0".as_ptr())?;
-        let delete_string = GetProcAddress(hmod, b"WindowsDeleteString\0".as_ptr())?;
-        let activate_instance = GetProcAddress(hmod, b"RoActivateInstance\0".as_ptr())?;
-        let get_activation_factory = GetProcAddress(hmod, b"RoGetActivationFactory\0".as_ptr())?;
-        Some(CombaseFns {
-            create_string: std::mem::transmute(create_string),
-            delete_string: std::mem::transmute(delete_string),
-            activate_instance: std::mem::transmute(activate_instance),
-            get_activation_factory: std::mem::transmute(get_activation_factory),
-        })
-    })
-    .as_ref()
-}
-
-pub unsafe fn ro_activate_instance(hstr: *mut c_void, instance: *mut *mut c_void) -> HRESULT {
-    match combase_fns() {
-        Some(f) => (f.activate_instance)(hstr, instance),
-        None => E_FAIL,
-    }
-}
-
-pub unsafe fn ro_get_activation_factory(
-    hstr: *mut c_void,
-    iid: *const GUID,
-    factory: *mut *mut c_void,
-) -> HRESULT {
-    match combase_fns() {
-        Some(f) => (f.get_activation_factory)(hstr, iid, factory),
-        None => E_FAIL,
-    }
-}
-
-pub struct OwnedHString(pub *mut c_void);
-
-impl OwnedHString {
-    pub fn from_str(s: &str) -> Result<Self, HRESULT> {
-        let f = combase_fns().ok_or(E_FAIL)?;
-        let wide: Vec<u16> = s.encode_utf16().collect();
-        let mut hstr: *mut c_void = std::ptr::null_mut();
-        let hr = unsafe { (f.create_string)(wide.as_ptr(), wide.len() as u32, &mut hstr) };
-        if hr >= 0 {
-            Ok(Self(hstr))
-        } else {
-            Err(hr)
-        }
-    }
-}
-
-impl Drop for OwnedHString {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            if let Some(f) = combase_fns() {
-                unsafe {
-                    (f.delete_string)(self.0);
-                }
-            }
-        }
-    }
 }
 
 #[repr(C)]

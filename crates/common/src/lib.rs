@@ -15,20 +15,17 @@ pub fn pipe_name_for_pid(explorer_pid: u32) -> String {
 /// How `glassbar_tap.dll` configures `Rectangle#BackgroundFill` on the XAML UI thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TapBgMode {
-    /// Restore Windows' original `BackgroundFill.Fill` brush and make visible.
+    /// Show Windows' native `BackgroundFill` (`Opacity = 1`, `Visibility = Visible`).
     #[default]
     Normal = 0,
-    /// Hide `BackgroundFill` (`Opacity = 0`, `Visibility = Collapsed`) — for Clear / Opaque.
+    /// Hide `BackgroundFill` (`Opacity = 0`, `Visibility = Collapsed`) so DWM accent shows through.
     Hide = 1,
-    /// Keep `BackgroundFill` visible and apply a native WinRT `AcrylicBrush(HostBackdrop)`.
-    Acrylic = 2,
 }
 
 impl TapBgMode {
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Hide,
-            2 => Self::Acrylic,
             _ => Self::Normal,
         }
     }
@@ -40,16 +37,12 @@ pub enum TapCommand {
     /// Health check -> replies `PONG ...`
     Ping,
     /// Apply XAML taskbar background & top-border state:
-    /// - `bg_mode`: `Normal`, `Hide`, or `Acrylic` (native Win11 XAML HostBackdrop AcrylicBrush)
+    /// - `bg_mode`: `Normal` or `Hide`
     /// - `hide_line`: hide `BackgroundStroke` (1px top divider line)
-    /// - `argb`: `#AARRGGBB` tint color (used by `Acrylic`; `A` maps to `TintOpacity`)
-    /// - `luminosity_pct`: `0..=100` mapped to `IAcrylicBrush2::TintLuminosityOpacity`
     /// - `duration_ms`: `0` for immediate apply, or `> 0` for Apple-eased smooth opacity transition
     Set {
         bg_mode: TapBgMode,
         hide_line: bool,
-        argb: u32,
-        luminosity_pct: u8,
         duration_ms: u16,
     },
     /// Restore all modified XAML elements to original Windows defaults
@@ -65,26 +58,20 @@ impl TapCommand {
             TapCommand::Set {
                 bg_mode,
                 hide_line,
-                argb,
-                luminosity_pct,
                 duration_ms,
-            } => {
-                format!(
-                    "SET {} {} {:08X} {} {}\n",
-                    bg_mode as u8,
-                    u8::from(hide_line),
-                    argb,
-                    luminosity_pct.min(100),
-                    duration_ms
-                )
-            }
+            } => format!(
+                "SET {} {} {}\n",
+                bg_mode as u8,
+                u8::from(hide_line),
+                duration_ms
+            ),
             TapCommand::Restore => "RESTORE\n".to_string(),
             TapCommand::Dump => "DUMP\n".to_string(),
         }
     }
 
     pub fn decode(line: &str) -> Option<Self> {
-        let mut parts = line.trim().split_whitespace();
+        let mut parts = line.split_whitespace();
         match parts.next()? {
             "PING" => Some(TapCommand::Ping),
             "RESTORE" => Some(TapCommand::Restore),
@@ -92,25 +79,21 @@ impl TapCommand {
             "SET" => {
                 let bg_raw = parts.next()?.parse::<u8>().ok()?;
                 let hide_line = parts.next()? != "0";
-                let argb = parts
-                    .next()
-                    .and_then(|s| u32::from_str_radix(s, 16).ok())
-                    .unwrap_or(0x28F5F8FF);
-                let luminosity_pct = parts
-                    .next()
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .unwrap_or(28)
-                    .min(100);
-                let duration_ms = parts
-                    .next()
+                // Current format: `SET <bg> <line> <dur>`.
+                // Legacy (<= v0.1.2) format: `SET <bg> <line> <argb> <lum> [dur]`.
+                let rest: Vec<&str> = parts.collect();
+                let dur_str = match rest.len() {
+                    1 => rest.first().copied(),
+                    n if n >= 3 => rest.get(2).copied(),
+                    _ => None,
+                };
+                let duration_ms = dur_str
                     .and_then(|s| s.parse::<u16>().ok())
                     .unwrap_or(0)
                     .min(2000);
                 Some(TapCommand::Set {
                     bg_mode: TapBgMode::from_u8(bg_raw),
                     hide_line,
-                    argb,
-                    luminosity_pct,
                     duration_ms,
                 })
             }
@@ -170,25 +153,32 @@ mod tests {
     }
 
     #[test]
-    fn tap_command_roundtrips_with_and_without_duration() {
+    fn tap_command_roundtrips_and_accepts_legacy_format() {
         let cmd = TapCommand::Set {
             bg_mode: TapBgMode::Hide,
             hide_line: true,
-            argb: 0,
-            luminosity_pct: 0,
             duration_ms: 280,
         };
         assert_eq!(TapCommand::decode(&cmd.encode()), Some(cmd));
-        // Backward-compatible 4-arg format defaults duration_ms to 0
+        // Legacy 4-arg format (no duration) -> duration_ms = 0
         assert_eq!(
             TapCommand::decode("SET 1 1 00000000 0"),
             Some(TapCommand::Set {
                 bg_mode: TapBgMode::Hide,
                 hide_line: true,
-                argb: 0,
-                luminosity_pct: 0,
                 duration_ms: 0,
             })
         );
+        // Legacy 5-arg format with duration
+        assert_eq!(
+            TapCommand::decode("SET 0 0 00000000 0 220"),
+            Some(TapCommand::Set {
+                bg_mode: TapBgMode::Normal,
+                hide_line: false,
+                duration_ms: 220,
+            })
+        );
+        // Legacy acrylic mode (2) now safely maps to Normal
+        assert_eq!(TapBgMode::from_u8(2), TapBgMode::Normal);
     }
 }

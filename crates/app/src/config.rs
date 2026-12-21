@@ -199,16 +199,34 @@ impl Config {
         PathBuf::from("config.toml")
     }
 
-    pub fn load_or_create() -> Self {
+    /// Loads `config.toml` strictly.
+    /// - `Ok(Some(cfg))`: parsed successfully
+    /// - `Ok(None)`: file does not exist
+    /// - `Err(msg)`: file exists but is unreadable or has a syntax/type error (with line info)
+    pub fn try_load() -> Result<Option<Self>, String> {
         let path = Self::config_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = toml::from_str::<Config>(&raw) {
-                return cfg;
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("无法读取 config.toml: {e}")),
+        };
+        toml::from_str::<Config>(&raw)
+            .map(Some)
+            .map_err(|e| summarize_toml_error(&e.to_string()))
+    }
+
+    /// Loads config for startup / CLI use.
+    /// Creates a default file ONLY when none exists; a broken file is never overwritten.
+    pub fn load_or_create() -> Self {
+        match Self::try_load() {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) => {
+                let cfg = Self::default();
+                let _ = cfg.save();
+                cfg
             }
+            Err(_) => Self::default(),
         }
-        let cfg = Self::default();
-        let _ = cfg.save();
-        cfg
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -219,6 +237,53 @@ impl Config {
                       # color 格式: \"#AARRGGBB\" (例如 \"#00000000\" 全透, \"#30000000\" 浅黑半透)\n\
                       # animation.preset 可选: \"apple\" (苹果丝滑 220/280ms) | \"snappy\" (140/180ms) | \"gentle\" (320/420ms) | \"off\"\n\n";
         fs::write(&path, format!("{header}{body}")).map_err(|e| e.to_string())
+    }
+}
+
+/// Condenses a multi-line `toml` error into one short line fit for a tray balloon,
+/// e.g. `TOML parse error at line 9, column 8: invalid string`.
+fn summarize_toml_error(full: &str) -> String {
+    let mut lines = full.lines().map(str::trim).filter(|l| !l.is_empty());
+    let head = lines.next().unwrap_or("config.toml 解析失败").to_string();
+    let detail = full
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty() && !l.starts_with('|') && !l.contains(" | "))
+        .unwrap_or("");
+    let mut msg = if detail.is_empty() || detail == head {
+        head
+    } else {
+        format!("{head}: {detail}")
+    };
+    if msg.chars().count() > 240 {
+        msg = msg.chars().take(240).collect();
+    }
+    msg
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn broken_toml_yields_short_line_numbered_error() {
+        let broken = "blur_strength = 20\nguard_transparency = true\n[desktop]\nmode = \"blur\n";
+        let err = toml::from_str::<Config>(broken).unwrap_err();
+        let msg = summarize_toml_error(&err.to_string());
+        assert!(msg.contains("line 4"), "msg={msg}");
+        assert!(!msg.contains('\n'));
+        assert!(msg.chars().count() <= 240);
+    }
+
+    #[test]
+    fn default_config_roundtrips_and_animation_defaults_to_apple() {
+        let cfg = Config::default();
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.animation.effective_durations(), (220, 280));
+        // Old config files without [animation] still load
+        let legacy = text.split("[animation]").next().unwrap();
+        assert!(toml::from_str::<Config>(legacy).is_ok());
     }
 }
 

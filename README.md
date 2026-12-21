@@ -23,7 +23,7 @@ Windows 11（特别是 24H2 / 25H2 / 26H2 Build 26300+）更新任务栏 XAML �
 **GlassBar** 从零使用纯原生 Rust + Win32 / COM / XAML Diagnostics API 重写，**零 Electron / WebView2 / WinUI3 / .NET 依赖**，专为现代 Windows 11 打造：
 
 - **极致轻量**：主程序 `glassbar.exe` 约 **400 KB**，注入模块 `glassbar_tap.dll` 约 **150 KB**；常驻后台工作集内存 **< 1 MB**（私有提交 **~1.8 MB**），静置 **0% CPU**，并主动禁用 IMM32 / TSF 输入法注入，杜绝第三方输入法挂钩导致的内存膨胀。
-- **精准适配 Win10 与全版本 Win11**：通过 `ntdll!RtlGetVersion` 自动识别系统内核版本——**Windows 11（Build 22000+，含 24H2/25H2/26H2）** 使用官方 `InitializeXamlDiagnosticsEx` + `IXamlDiagnostics` + `CoreDispatcher::RunAsync` 精准隐藏 `BackgroundFill` / `BackgroundStroke`；**Windows 10（Build < 22000）** 自动切换为纯原生 DWM 合成模式，零注入开销，且所有 COM 回调与后台线程均有 `catch_unwind` 兜底，绝不拖垮 `explorer.exe`。
+- **精准适配全版本 Win11（并内置 Win10 实验性纯 DWM 模式）**：通过 `ntdll!RtlGetVersion` 自动识别系统内核版本——**Windows 11（Build 22000+，含 24H2/25H2/26H2）** 使用官方 `InitializeXamlDiagnosticsEx` + `IXamlDiagnostics` + `CoreDispatcher::RunAsync` 精准隐藏 `BackgroundFill` / `BackgroundStroke`；**Windows 10（Build < 22000，实验性支持，欢迎提交 `compat_verify.ps1` 实机报告）** 自动切换为纯原生 DWM 合成模式，零注入开销，且所有 COM 回调与后台线程均有 `catch_unwind` 兜底，绝不拖垮 `explorer.exe`。
 - **5 种外观模式 + 5 档毛玻璃雾度调节**：支持全透明（Clear）、毛玻璃模糊（Blur）、亚克力磨砂（Acrylic）、纯色（Opaque）与系统默认（Normal）；毛玻璃支持 **20% / 40% / 60% / 80% / 100%** 平滑调节，并针对任务栏点击获焦场景做了 0ms 重绘补偿，点击任务栏永不变黑。
 - **苹果风格 VSync 丝滑过渡动画**：内置 `DwmFlush()` 垂直同步双引擎动画（自动适配 60 / 120 / 144 / 240Hz 刷新率），采用 Apple `cubic-bezier(0.25, 1, 0.5, 1)` 快出慢收曲线与非对称时长（进入实化 `220ms` / 释放通透 `280ms`），支持 16ms 极速起手、动画中途无缝打断折返、桌面 ↔ 最大化/分屏 XAML 原生材质柔滑淡入淡出，且静置时线程彻底休眠（**0% CPU**）。可在 `config.toml` 的 `[animation]` 中自由切换 `apple` / `snappy` / `gentle` / `off` 或自定义毫秒时长。
 - **三套独立状态规则**：分别支持 **常规桌面**、**窗口最大化**、**分屏 / 拼满屏幕（双栏并排、三栏、四宫格等）** 独立样式；采用零堆分配的 2D X-Sweep 矩形并集算法计算屏幕覆盖率（默认 100% 拼满触发，内置 0.5% 分屏缝隙容差），支持多显示器独立判定。

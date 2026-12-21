@@ -153,8 +153,6 @@ fn handle_cli(args: &[String]) -> Result<(), String> {
                     TapCommand::Set {
                         bg_mode,
                         hide_line: mode.hides_xaml_background(),
-                        argb: 0,
-                        luminosity_pct: 0,
                         duration_ms: 0,
                     },
                 )?;
